@@ -653,6 +653,33 @@ impl EGraph {
         Ok((inputs, output, termdag))
     }
 
+    /// Iterate over each row in a function table.
+    pub fn for_each_row<F>(&self, sym: &str, mut callback: F) -> Result<(), Error>
+    where
+        F: FnMut(&[Value]),
+    {
+        let func = self
+            .functions
+            .get(sym)
+            .ok_or(TypeError::UnboundFunction(sym.to_owned(), span!()))?;
+
+        self.backend.for_each_while(func.backend_id, |row| {
+            callback(&row.vals);
+            true
+        });
+        Ok(())
+    }
+
+    /// Convert a Value to an i64. Panics if the value is not an i64.
+    pub fn eval_i64(&self, value: Value) -> i64 {
+        self.backend.base_values().unwrap::<i64>(value)
+    }
+
+    /// Convert a Value to a String. Panics if the value is not a String.
+    pub fn eval_string(&self, value: Value) -> String {
+        self.backend.base_values().unwrap::<String>(value)
+    }
+
     /// Print up to `n` the tuples in a given function.
     /// Print all tuples if `n` is not provided.
     pub fn print_function(
