@@ -831,42 +831,67 @@ impl EGraph {
                 }
             }
 
-            let mut rule_plan_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(rules.len());
+            let n_rules = rules.len();
+            if n_rules == 0 {
+                return Ok(0);
+            }
+            let mut order: Vec<usize> = (0..n_rules).collect();
+            let mut hits: Vec<u64> = vec![0; n_rules];
+            let mut per_rule_constraints: Vec<
+                Vec<SmallVec<[(core_relations::AtomId, Constraint); 4]>>,
+            > = vec![Vec::new(); n_rules];
             let mut steps_changed = 0usize;
-            let mut start_rule_idx = 0usize;
+            let mut start_pos = 0usize;
 
             while steps_changed < limit {
-                if rules.is_empty() || start_rule_idx >= rules.len() {
+                if start_pos >= n_rules {
                     break;
                 }
                 let ts = self.next_ts();
                 let uf_size_before = self.db.get_table(self.uf_table).len();
-                let mut rsb = self.db.new_rule_set();
-                rule_plan_ranges.clear();
 
-                for rule in &rules[start_rule_idx..] {
-                    let info = &mut self.rules[*rule];
+                // Populate non-empty seminaive constraint variants directly into reused buffers
+                // (zero RuleSet / Plan / ActionInfo / SymbolMap cloning per step).
+                for (slot, &r_idx) in order[start_pos..].iter().enumerate() {
+                    let info = &self.rules[rules[r_idx]];
                     let cached_plan = info.cached_plan.as_ref().unwrap();
-                    let before = rsb.num_plans();
-                    info.query
-                        .add_rules_from_cached(&mut rsb, info.last_run_at, cached_plan);
-                    let after = rsb.num_plans();
-                    rule_plan_ranges.push(before..after);
+                    info.query.collect_seminaive_constraints(
+                        &self.db,
+                        info.last_run_at,
+                        cached_plan,
+                        &mut per_rule_constraints[slot],
+                    );
                 }
-                let ruleset = rsb.build();
 
-                let (changed, matched_rel_rule) = if depth_first {
-                    self.db.run_rule_set_df(&ruleset, &rule_plan_ranges, context)
-                } else {
-                    (self.db.run_rule_set_fast(&ruleset, context), None)
+                let active_len = n_rules - start_pos;
+                let (changed, matched_rel) = {
+                    let groups: SmallVec<
+                        [(
+                            &core_relations::CachedPlan,
+                            &[SmallVec<[(core_relations::AtomId, Constraint); 4]>],
+                        ); 16],
+                    > = order[start_pos..]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &r_idx)| {
+                            let plan = self.rules[rules[r_idx]]
+                                .cached_plan
+                                .as_ref()
+                                .unwrap()
+                                .plan
+                                .as_ref();
+                            (plan, per_rule_constraints[slot].as_slice())
+                        })
+                        .collect();
+                    self.db.run_cached_plans_step(&groups, depth_first, context)
                 };
 
-                let checked_end_excl = match matched_rel_rule {
-                    Some(rel) => start_rule_idx + rel + 1,
-                    None => rules.len(),
+                let checked_end_excl = match matched_rel {
+                    Some(rel) => start_pos + rel + 1,
+                    None => start_pos + active_len,
                 };
-                for rule in &rules[start_rule_idx..checked_end_excl] {
-                    self.rules[*rule].last_run_at = ts;
+                for &r_idx in &order[start_pos..checked_end_excl] {
+                    self.rules[rules[r_idx]].last_run_at = ts;
                 }
 
                 let panic_message = self.panic_message.lock().unwrap().take();
@@ -888,17 +913,30 @@ impl EGraph {
                 }
 
                 if !changed {
-                    if depth_first && matched_rel_rule.is_some() && checked_end_excl < rules.len() {
-                        // A rule matched idempotently before we checked the remaining rules;
-                        // continue checking the rest of the ruleset without halting early.
-                        start_rule_idx = checked_end_excl;
+                    if depth_first && matched_rel.is_some() && checked_end_excl < n_rules {
+                        start_pos = checked_end_excl;
                         continue;
                     }
                     break;
                 }
 
-                start_rule_idx = 0;
+                if let Some(rel) = matched_rel {
+                    let hit_r_idx = order[start_pos + rel];
+                    hits[hit_r_idx] = hits[hit_r_idx].saturating_add(1);
+                }
+
+                start_pos = 0;
                 steps_changed += 1;
+
+                // Periodically reorder rules by dynamic hit frequency in depth-first mode
+                // (with decay to adapt to execution phases). Only runs when start_pos == 0.
+                if depth_first && (steps_changed & 255) == 0 && n_rules > 1 {
+                    order.sort_by(|&a, &b| hits[b].cmp(&hits[a]).then_with(|| a.cmp(&b)));
+                    for h in &mut hits {
+                        *h >>= 1;
+                    }
+                }
+
                 let uf_size_after = self.db.get_table(self.uf_table).len();
                 if uf_size_before == uf_size_after {
                     self.inc_ts();

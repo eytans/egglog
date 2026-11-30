@@ -34,7 +34,7 @@ use crate::{
         MIN_TOP_INDEX_KEYS_PER_WORKER, action_batch_size, free_join_can_fork,
         free_join_fork_min_frames, parallelize_db_level_op, top_index_shape_is_eligible,
     },
-    query::{Atom, RuleSet},
+    query::{ActionInfo, Atom, CachedPlan, RuleSet},
     row_buffer::{RowBuffer, TaggedRowBuffer},
     table_spec::{ColumnId, Offset, WrappedTableRef},
 };
@@ -49,7 +49,7 @@ use super::{
     },
     packed_cache::{OwnedAtomRows, TrieCache},
     packed_trie::{ChildShape, TrieNode},
-    plan::{JoinHeader, JoinStage, JoinStages, MatId, MatScanMode, MatSpec, Plan},
+    plan::{JoinHeader, JoinStage, JoinStages, MatId, MatScanMode, MatSpec, Plan, SinglePlan},
     prepared_index::{
         PreparedIndexRef, PreparedJoinIndexes, PreparedPlanIndexes, StageMask,
         columns_are_cacheable,
@@ -716,6 +716,441 @@ impl Database {
         drop(arena);
         let changed = self.merge_all();
         (changed, matched_rule)
+    }
+
+    /// Execute a list of rule groups (each a `&CachedPlan` plus its non-empty
+    /// seminaive constraint variants) directly without constructing a [`RuleSet`]
+    /// or cloning plans/actions/symbol maps.
+    ///
+    /// When `depth_first` is `true`, commits and returns as soon as a rule group
+    /// produces at least one successful action execution (`(changed, Some(group_idx))`).
+    pub fn run_cached_plans_step<'a>(
+        &mut self,
+        groups: &[(&'a CachedPlan, &'a [SmallVec<[(AtomId, Constraint); 4]>])],
+        depth_first: bool,
+        context: ExternalContext<'_>,
+    ) -> (bool, Option<usize>) {
+        if groups.is_empty() {
+            return (false, None);
+        }
+        let exec_state = ExecutionState::new(self.read_only_view_with(context), Default::default());
+        let mut flush_state = exec_state.clone();
+        let mut fallback_arena: Option<SharedArena> = None;
+        let mut reusable_bindings = Bindings::new(LOCAL_ACTION_BATCH_SIZE);
+        let mut matched_group = None;
+
+        for (group_idx, (cached, variants)) in groups.iter().enumerate() {
+            if exec_state.should_stop() {
+                break;
+            }
+            if variants.is_empty() {
+                continue;
+            }
+            let mut action_buf = DirectActionBuffer {
+                action: &cached.actions,
+                state: ActionState {
+                    n_runs: 0,
+                    len: 0,
+                    bindings: mem::replace(&mut reusable_bindings, Bindings::new(0)),
+                },
+                matches: 0,
+            };
+
+            for extra_constraints in *variants {
+                if exec_state.should_stop() {
+                    break;
+                }
+                if let Some(handled) = self.try_run_two_atom_pk_fast(
+                    cached,
+                    extra_constraints,
+                    &mut action_buf,
+                    &exec_state,
+                ) {
+                    let _ = handled;
+                    if cached.actions.used_vars.is_empty() && action_buf.state.len > 0 && !exec_state.should_stop() {
+                        action_buf.flush(&mut flush_state);
+                    }
+                    continue;
+                }
+
+                // General fallback: evaluate the cached plan directly with stack headers
+                // (no Plan / SymbolMap / ActionInfo / RuleSet cloning, no TrieCache in DF mode).
+                let arena = fallback_arena.get_or_insert_with(SharedArena::new);
+                let join_state = JoinState::new(self, exec_state.seed(), None, arena);
+                self.run_cached_plan_with_extra_constraints(
+                    cached,
+                    extra_constraints,
+                    &join_state,
+                    &mut action_buf,
+                );
+                if cached.actions.used_vars.is_empty() && action_buf.state.len > 0 && !exec_state.should_stop() {
+                    action_buf.flush(&mut flush_state);
+                }
+            }
+
+            if !exec_state.should_stop() {
+                action_buf.flush(&mut flush_state);
+            }
+            let group_matches = action_buf.matches;
+            reusable_bindings = action_buf.state.bindings;
+            reusable_bindings.clear();
+
+            if exec_state.should_stop() {
+                break;
+            }
+            if depth_first && group_matches > 0 {
+                matched_group = Some(group_idx);
+                break;
+            }
+        }
+
+        drop(flush_state);
+        drop(exec_state);
+        drop(fallback_arena);
+        let changed = self.merge_all();
+        (changed, matched_group)
+    }
+
+    fn run_cached_plan_with_extra_constraints<'a, 'state, 'exec>(
+        &'a self,
+        cached: &'a CachedPlan,
+        extra_constraints: &[(AtomId, Constraint)],
+        join_state: &JoinState<'a, 'state, 'exec>,
+        action_buf: &mut DirectActionBuffer<'a>,
+    ) {
+        let plan = &cached.plan;
+        let atoms = plan.atoms();
+        let mut headers: SmallVec<[JoinHeader; 4]> =
+            SmallVec::with_capacity(extra_constraints.len() + plan.header().len());
+        for (atom_id, constraint) in extra_constraints {
+            let table = atoms[*atom_id].table;
+            let processed = self.process_constraints(table, std::slice::from_ref(constraint));
+            assert!(
+                processed.slow.is_empty(),
+                "Cached plans only support constraints with a fast pushdown. Got: {constraint:?} for table {table:?}"
+            );
+            if processed.subset.size() == 0 {
+                return;
+            }
+            headers.push(JoinHeader {
+                atom: *atom_id,
+                constraints: processed.fast,
+                subset: processed.subset,
+            });
+        }
+        for JoinHeader {
+            atom, constraints, ..
+        } in plan.header()
+        {
+            let table = atoms[*atom].table;
+            let processed = self.process_constraints(table, constraints);
+            assert!(
+                processed.slow.is_empty(),
+                "Cached plans only support constraints with a fast pushdown. Got: {constraints:?} for table {table:?}"
+            );
+            if processed.subset.size() == 0 {
+                return;
+            }
+            headers.push(JoinHeader {
+                atom: *atom,
+                constraints: processed.fast,
+                subset: processed.subset,
+            });
+        }
+
+        let mut binding_info = BindingInfo::default();
+        for (id, info) in atoms.iter() {
+            let atom_headers: SmallVec<[&JoinHeader; 2]> =
+                headers.iter().filter(|h| h.atom == id).collect();
+            match join_state.root_node(info.table, &atom_headers) {
+                Some(node) => binding_info.insert_node(id, node),
+                None => return,
+            }
+        }
+        let prepared_index = PreparedPlanIndexes::new(self, plan);
+        match (plan, &prepared_index) {
+            (Plan::SinglePlan(sp), PreparedPlanIndexes::Single(prepared)) => {
+                join_state.run_join_stages(
+                    &sp.stages,
+                    prepared,
+                    &sp.atoms,
+                    sp.actions,
+                    &mut binding_info,
+                    action_buf,
+                );
+            }
+            (
+                Plan::DecomposedPlan(dp),
+                PreparedPlanIndexes::Decomposed {
+                    blocks: prepared_blocks,
+                    result: prepared_result,
+                },
+            ) => {
+                let mut materializations = DenseIdMap::with_capacity(dp.stages.blocks.len());
+                for i in 0..dp.stages.blocks.len() {
+                    materializations.insert(MatId::from_usize(i), Default::default());
+                }
+                let specs = dp
+                    .stages
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, block)| (MatId::from_usize(i), block.1.clone()))
+                    .collect();
+                let mut materializer = InPlaceMaterializer {
+                    specs: &specs,
+                    materializations,
+                    scratch_key: Default::default(),
+                    scratch_val: Default::default(),
+                };
+                for (mat_id, (stage_block, prepared_block)) in
+                    dp.stages.blocks.iter().zip(prepared_blocks).enumerate()
+                {
+                    let mat_id = MatId::from_usize(mat_id);
+                    join_state.run_join_stages(
+                        &stage_block.0,
+                        prepared_block,
+                        &dp.atoms,
+                        mat_id,
+                        &mut binding_info,
+                        &mut materializer,
+                    );
+                    if materializer.materializations[mat_id].is_empty() {
+                        return;
+                    }
+                    binding_info.materializations.insert(
+                        mat_id,
+                        Arc::new(materializer.materializations.take(mat_id).unwrap()),
+                    );
+                }
+                join_state.run_join_stages(
+                    &dp.result_block,
+                    prepared_result,
+                    &dp.atoms,
+                    dp.actions,
+                    &mut binding_info,
+                    action_buf,
+                );
+            }
+            _ => unreachable!("prepared plan shape must match logical plan"),
+        }
+    }
+
+    /// General fast-path for 2-atom `SinglePlan` queries where one atom has a tiny
+    /// constrained subset (`<= 4` rows, yielding `<= 1` live row) and the second
+    /// atom's primary key columns are completely determined by the first atom and/or
+    /// constant constraints.
+    ///
+    /// Returns `Some(())` if handled completely (0 or 1 match pushed into `action_buf`),
+    /// or `None` to fall back to general Free Join execution.
+    fn try_run_two_atom_pk_fast<'a>(
+        &'a self,
+        cached: &'a CachedPlan,
+        extra_constraints: &[(AtomId, Constraint)],
+        action_buf: &mut DirectActionBuffer<'a>,
+        exec_state: &ExecutionState<'a>,
+    ) -> Option<()> {
+        let Plan::SinglePlan(sp) = &cached.plan else {
+            return None;
+        };
+        if sp.atoms.n_ids() != 2 {
+            return None;
+        }
+        let mut atom_iter = sp.atoms.iter();
+        let (id0, atom0) = atom_iter.next()?;
+        let (id1, atom1) = atom_iter.next()?;
+
+        let sub0 = self.fast_atom_subset(sp, id0, atom0.table, extra_constraints)?;
+        if sub0.is_empty() {
+            return Some(());
+        }
+        let sub1 = self.fast_atom_subset(sp, id1, atom1.table, extra_constraints)?;
+        if sub1.is_empty() {
+            return Some(());
+        }
+
+        // Try the smaller subset as the driving atom first.
+        let candidates = if sub0.size() <= sub1.size() {
+            [(id0, atom0, &sub0, id1, atom1), (id1, atom1, &sub1, id0, atom0)]
+        } else {
+            [(id1, atom1, &sub1, id0, atom0), (id0, atom0, &sub0, id1, atom1)]
+        };
+
+        for (drive_id, drive_atom, drive_sub, probe_id, probe_atom) in candidates {
+            if drive_sub.size() > 4 {
+                continue;
+            }
+            let probe_info = &self.tables[probe_atom.table];
+            let n_keys = probe_info.spec.n_keys;
+            if n_keys == 0 || n_keys > 4 {
+                continue;
+            }
+
+            // Determine how each primary-key column of `probe_atom` is populated.
+            enum KeySource {
+                DriveCol(usize),
+                Const(Value),
+            }
+            let mut key_sources: SmallVec<[KeySource; 4]> = SmallVec::with_capacity(n_keys);
+            let mut all_keys_resolved = true;
+            for k in 0..n_keys {
+                let col = ColumnId::from_usize(k);
+                if let Some(var) = probe_atom.var_columns.get_var(col)
+                    && let Some(d_col) = drive_atom.var_columns.get_col(var)
+                {
+                    key_sources.push(KeySource::DriveCol(d_col.index()));
+                    continue;
+                }
+                if let Some(val) =
+                    find_eq_const(probe_id, col, &probe_atom.constraints.slow, sp, extra_constraints)
+                {
+                    key_sources.push(KeySource::Const(val));
+                    continue;
+                }
+                all_keys_resolved = false;
+                break;
+            }
+            if !all_keys_resolved {
+                continue;
+            }
+
+            // Scan the tiny driving subset (`<= 4` entries) and filter live rows against all
+            // constraints on `drive_id`. If more than 1 live row matches, fall back to Free Join
+            // to guarantee exact deduplication semantics.
+            let drive_table = &self.tables[drive_atom.table].table;
+            let mut row_buf = TaggedRowBuffer::new(drive_table.spec().arity());
+            let mut cur = Offset::new(0);
+            let mut live_drive_row: Option<SmallVec<[Value; 8]>> = None;
+            let mut multiple_live = false;
+            loop {
+                row_buf.clear();
+                let next = drive_table.scan_bounded(drive_sub.as_ref(), cur, 8, &mut row_buf);
+                for (_, row) in row_buf.iter() {
+                    if !row_matches_atom_constraints(
+                        row,
+                        drive_id,
+                        &drive_atom.constraints.slow,
+                        sp,
+                        extra_constraints,
+                    ) {
+                        continue;
+                    }
+                    if live_drive_row.is_some() {
+                        multiple_live = true;
+                        break;
+                    }
+                    live_drive_row = Some(SmallVec::from_slice(row));
+                }
+                if multiple_live {
+                    break;
+                }
+                match next {
+                    Some(n) => cur = n,
+                    None => break,
+                }
+            }
+            if multiple_live {
+                return None;
+            }
+            let Some(drive_row) = live_drive_row else {
+                return Some(());
+            };
+
+            // Direct O(1) primary-key lookup into `probe_table`.
+            let mut key: SmallVec<[Value; 4]> = SmallVec::with_capacity(n_keys);
+            for src in &key_sources {
+                key.push(match *src {
+                    KeySource::DriveCol(idx) => drive_row[idx],
+                    KeySource::Const(v) => v,
+                });
+            }
+            let Some(probe_row) = probe_info.table.get_row(&key) else {
+                return Some(());
+            };
+            if !row_matches_atom_constraints(
+                &probe_row.vals,
+                probe_id,
+                &probe_atom.constraints.slow,
+                sp,
+                extra_constraints,
+            ) {
+                return Some(());
+            }
+
+            // Verify all shared variables between `probe_atom` and `drive_atom`.
+            for (p_col, var) in probe_atom.var_columns.iter() {
+                if let Some(d_col) = drive_atom.var_columns.get_col(var)
+                    && probe_row.vals[p_col.index()] != drive_row[d_col.index()]
+                {
+                    return Some(());
+                }
+            }
+
+            // Populate bindings for all bound variables and verify `used_vars` safety invariant.
+            let mut bindings = DenseIdMap::<Variable, Value>::default();
+            for (d_col, var) in drive_atom.var_columns.iter() {
+                bindings.insert(var, drive_row[d_col.index()]);
+            }
+            for (p_col, var) in probe_atom.var_columns.iter() {
+                bindings.insert(var, probe_row.vals[p_col.index()]);
+            }
+            if !cached
+                .actions
+                .used_vars
+                .iter()
+                .all(|v| bindings.get(*v).is_some())
+            {
+                return None;
+            }
+            action_buf.push_bindings(sp.actions, &bindings, || exec_state.clone());
+            return Some(());
+        }
+
+        None
+    }
+
+    fn fast_atom_subset(
+        &self,
+        sp: &SinglePlan,
+        atom_id: AtomId,
+        table_id: TableId,
+        extra_constraints: &[(AtomId, Constraint)],
+    ) -> Option<Subset> {
+        let table = &self.tables[table_id].table;
+        let mut sub: Option<Subset> = None;
+        let mut intersect_constraint = |c: &Constraint| -> bool {
+            if let Some(s) = table.fast_subset(c) {
+                if s.is_empty() {
+                    sub = Some(Subset::empty());
+                    return false;
+                }
+                match &mut sub {
+                    Some(existing) => {
+                        with_pool_set(|ps| existing.intersect(s.as_ref(), &ps.get_pool()));
+                        if existing.is_empty() {
+                            return false;
+                        }
+                    }
+                    None => sub = Some(s),
+                }
+            }
+            true
+        };
+        for (aid, c) in extra_constraints {
+            if *aid == atom_id && !intersect_constraint(c) {
+                return Some(Subset::empty());
+            }
+        }
+        for h in &sp.header {
+            if h.atom == atom_id {
+                for c in h.constraints.iter() {
+                    if !intersect_constraint(c) {
+                        return Some(Subset::empty());
+                    }
+                }
+            }
+        }
+        Some(sub.unwrap_or_else(|| table.all()))
     }
 }
 
@@ -2712,6 +3147,167 @@ where
     fn supports_global_partition(&self) -> bool {
         false
     }
+}
+
+/// Single-action serial buffer used by [`Database::run_cached_plans_step`] to
+/// execute a [`CachedPlan`] directly without allocating a [`RuleSet`],
+/// [`MatchCounter`], or `DenseIdMap<ActionId, ActionState>`.
+struct DirectActionBuffer<'a> {
+    action: &'a ActionInfo,
+    state: ActionState,
+    matches: usize,
+}
+
+impl<'scope, 'exec, 'outer: 'scope> ActionBuffer<'scope, 'exec, ActionId>
+    for DirectActionBuffer<'outer>
+where
+    'exec: 'scope,
+{
+    type AsLocal<'b>
+        = Self
+    where
+        'scope: 'b;
+    type AsGlobalSerial<'b>
+        = Self
+    where
+        'scope: 'b;
+
+    fn push_bindings(
+        &mut self,
+        _action: ActionId,
+        bindings: &DenseIdMap<Variable, Value>,
+        mut to_exec_state: impl FnMut() -> ExecutionState<'scope>,
+    ) {
+        self.state.n_runs += 1;
+        self.state.len += 1;
+        // SAFETY: `used_vars` is constant for this rule; every variable in `used_vars`
+        // is guaranteed present in `bindings`.
+        unsafe {
+            self.state.bindings.push(bindings, &self.action.used_vars);
+        }
+        if self.state.len >= LOCAL_ACTION_BATCH_SIZE {
+            let mut state = to_exec_state();
+            let succeeded = state.run_instrs(&self.action.instrs, &mut self.state.bindings);
+            self.state.bindings.clear();
+            self.matches += succeeded;
+            self.state.len = 0;
+        }
+    }
+
+    fn flush(&mut self, exec_state: &mut ExecutionState) {
+        if self.state.len > 0 {
+            let succeeded = exec_state.run_instrs(&self.action.instrs, &mut self.state.bindings);
+            self.state.bindings.clear();
+            self.matches += succeeded;
+            self.state.len = 0;
+        }
+    }
+
+    fn recur<'local, 'rows>(
+        &mut self,
+        mut local: BorrowedLocalState<'local, 'rows, 'exec>,
+        subset_clone_plan: SubsetClonePlan<'_>,
+        _to_exec_state: impl FnMut() -> ExecutionState<'scope> + Send + 'scope,
+        work: impl for<'b> FnOnce(BorrowedLocalState<'b, 'scope, 'exec>, &mut Self) + Send + 'scope,
+    ) where
+        'rows: 'scope,
+    {
+        let mut inner: LocalState<'scope, 'exec> = local.clone_state(subset_clone_plan);
+        work(inner.borrow_mut(), self)
+    }
+
+    fn recur_global_serial<'local, 'rows>(
+        &mut self,
+        mut local: BorrowedLocalState<'local, 'rows, 'exec>,
+        subset_clone_plan: SubsetClonePlan<'_>,
+        _to_exec_state: impl FnMut() -> ExecutionState<'scope> + Send + 'scope,
+        work: impl for<'b> FnOnce(BorrowedLocalState<'b, 'scope, 'exec>, &mut Self) + Send + 'scope,
+    ) where
+        'rows: 'scope,
+    {
+        let mut inner: LocalState<'scope, 'exec> = local.clone_state(subset_clone_plan);
+        work(inner.borrow_mut(), self)
+    }
+
+    fn supports_parallel_drain(&self) -> bool {
+        false
+    }
+}
+
+fn row_matches_constraint(row: &[Value], c: &Constraint) -> bool {
+    match *c {
+        Constraint::Eq { l_col, r_col } => row[l_col.index()] == row[r_col.index()],
+        Constraint::EqConst { col, val } => row[col.index()] == val,
+        Constraint::LtConst { col, val } => row[col.index()] < val,
+        Constraint::GtConst { col, val } => row[col.index()] > val,
+        Constraint::LeConst { col, val } => row[col.index()] <= val,
+        Constraint::GeConst { col, val } => row[col.index()] >= val,
+    }
+}
+
+fn row_matches_atom_constraints(
+    row: &[Value],
+    atom_id: AtomId,
+    slow: &[Constraint],
+    sp: &SinglePlan,
+    extra_constraints: &[(AtomId, Constraint)],
+) -> bool {
+    for c in slow {
+        if !row_matches_constraint(row, c) {
+            return false;
+        }
+    }
+    for h in &sp.header {
+        if h.atom == atom_id {
+            for c in h.constraints.iter() {
+                if !row_matches_constraint(row, c) {
+                    return false;
+                }
+            }
+        }
+    }
+    for (aid, c) in extra_constraints {
+        if *aid == atom_id && !row_matches_constraint(row, c) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_eq_const(
+    atom_id: AtomId,
+    col: ColumnId,
+    slow: &[Constraint],
+    sp: &SinglePlan,
+    extra_constraints: &[(AtomId, Constraint)],
+) -> Option<Value> {
+    for c in slow {
+        if let Constraint::EqConst { col: c_col, val } = *c
+            && c_col == col
+        {
+            return Some(val);
+        }
+    }
+    for h in &sp.header {
+        if h.atom == atom_id {
+            for c in h.constraints.iter() {
+                if let Constraint::EqConst { col: c_col, val } = *c
+                    && c_col == col
+                {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    for (aid, c) in extra_constraints {
+        if *aid == atom_id
+            && let Constraint::EqConst { col: c_col, val } = *c
+            && c_col == col
+        {
+            return Some(val);
+        }
+    }
+    None
 }
 
 /// The action buffer we use if we are executing in a single-threaded

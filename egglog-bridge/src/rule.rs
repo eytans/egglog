@@ -858,6 +858,64 @@ impl Query {
             let _ = rsb.add_rule_from_cached_plan(&cached_plan.plan, &constraints);
         }
     }
+
+    /// Collect non-empty seminaive constraint sets for this rule directly without
+    /// constructing a [`RuleSet`], reusing `out` across iterations.
+    pub(crate) fn collect_seminaive_constraints(
+        &self,
+        db: &core_relations::Database,
+        mid_ts: Timestamp,
+        cached_plan: &CachedPlanInfo,
+        out: &mut Vec<SmallVec<[(core_relations::AtomId, Constraint); 4]>>,
+    ) {
+        out.clear();
+        if !self.seminaive || (self.atoms.is_empty() && mid_ts == Timestamp::new(0)) {
+            out.push(SmallVec::new());
+            return;
+        }
+        if let Some(focus_atom) = self.sole_focus {
+            let (focus_table, _, schema_info) = &self.atoms[focus_atom];
+            let ts_col = ColumnId::from_usize(schema_info.ts_col());
+            let focus_c = Constraint::GeConst {
+                col: ts_col,
+                val: mid_ts.to_value(),
+            };
+            if db.estimate_size(*focus_table, Some(focus_c.clone())) == 0 {
+                return;
+            }
+            let mut cs = SmallVec::new();
+            cs.push((cached_plan.atom_mapping[focus_atom], focus_c));
+            out.push(cs);
+            return;
+        }
+        'outer: for focus_atom in 0..self.atoms.len() {
+            let (focus_table, _, focus_schema) = &self.atoms[focus_atom];
+            let focus_ts_col = ColumnId::from_usize(focus_schema.ts_col());
+            let focus_c = Constraint::GeConst {
+                col: focus_ts_col,
+                val: mid_ts.to_value(),
+            };
+            if db.estimate_size(*focus_table, Some(focus_c.clone())) == 0 {
+                continue 'outer;
+            }
+            let mut cs = SmallVec::new();
+            cs.push((cached_plan.atom_mapping[focus_atom], focus_c));
+            for (i, (_, _, schema_info)) in self.atoms[0..focus_atom].iter().enumerate() {
+                if mid_ts == Timestamp::new(0) {
+                    continue 'outer;
+                }
+                let ts_col = ColumnId::from_usize(schema_info.ts_col());
+                cs.push((
+                    cached_plan.atom_mapping[i],
+                    Constraint::LtConst {
+                        col: ts_col,
+                        val: mid_ts.to_value(),
+                    },
+                ));
+            }
+            out.push(cs);
+        }
+    }
 }
 
 /// State that is used during query execution to translate variabes in egglog

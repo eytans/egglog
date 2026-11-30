@@ -37,10 +37,10 @@ pub struct SymbolMap {
 
 /// A cached plan for a given rule.
 pub struct CachedPlan {
-    plan: Plan,
-    desc: Arc<str>,
-    symbol_map: SymbolMap,
-    actions: ActionInfo,
+    pub(crate) plan: Plan,
+    pub(crate) desc: Arc<str>,
+    pub(crate) symbol_map: SymbolMap,
+    pub(crate) actions: ActionInfo,
 }
 
 #[derive(Debug, Clone)]

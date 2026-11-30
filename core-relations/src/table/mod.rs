@@ -1074,6 +1074,14 @@ impl SortedWritesTable {
             "{:?}",
             self.offsets
         );
+        if let Some(&(last_v, last_row)) = self.offsets.last() {
+            if val > last_v {
+                return Err(self.data.next_row());
+            }
+            if val == last_v {
+                return Ok((last_row, self.data.next_row()));
+            }
+        }
         match self.offsets.binary_search_by_key(&val, |(v, _)| *v) {
             Ok(got) => Ok((
                 self.offsets[got].1,
