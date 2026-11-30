@@ -2147,7 +2147,14 @@ where
             GenericCommand::Rule { rule } => GenericCommand::Rule {
                 rule: rule.visit_actions(f),
             },
-            GenericCommand::Action(action) => GenericCommand::Action(f(action)),
+            GenericCommand::Action(action) => GenericCommand::Action(
+                GenericActions::singleton(action)
+                    .visit_actions(f)
+                    .0
+                    .into_iter()
+                    .next()
+                    .unwrap(),
+            ),
             GenericCommand::Fail(span, cmd) => {
                 GenericCommand::Fail(span, Box::new(cmd.visit_actions(f)))
             }

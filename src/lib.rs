@@ -2942,19 +2942,6 @@ impl<'a> BackendRule<'a> {
         }
     }
 
-    /// The [`crate::Context`] that applies when compiling
-    /// primitives on the action side (RHS) of this rule. Under
-    /// seminaive, actions may write but not read; a `:naive` rule
-    /// widens to [`Context::Full`] so writes and reads are both
-    /// admissible.
-    fn action_context(&self) -> crate::Context {
-        if self.requires_read_context {
-            crate::Context::Full
-        } else {
-            crate::Context::Write
-        }
-    }
-
     fn entry(&mut self, x: &core::ResolvedAtomTerm) -> QueryEntry {
         self.entries
             .entry(x.clone())
@@ -3058,6 +3045,49 @@ impl<'a> BackendRule<'a> {
     }
 
     fn actions(&mut self, actions: &core::ResolvedCoreActions) -> Result<(), Error> {
+        let functions = self.functions;
+        let type_info = self.type_info;
+        let requires_read_context = self.requires_read_context;
+        Self::compile_actions(
+            &mut self.rb,
+            functions,
+            type_info,
+            requires_read_context,
+            &mut self.entries,
+            actions,
+        )
+    }
+
+    fn compile_actions(
+        rb: &mut egglog_bridge::RuleBuilder<'_>,
+        functions: &IndexMap<String, Function>,
+        type_info: &TypeInfo,
+        read_contexts: bool,
+        entries: &mut HashMap<core::ResolvedAtomTerm, QueryEntry>,
+        actions: &core::ResolvedCoreActions,
+    ) -> Result<(), Error> {
+        let action_ctx = if read_contexts {
+            crate::Context::Full
+        } else {
+            crate::Context::Write
+        };
+        let resolve_entry = |rb: &mut egglog_bridge::RuleBuilder<'_>,
+                             entries: &mut HashMap<core::ResolvedAtomTerm, QueryEntry>,
+                             x: &core::ResolvedAtomTerm|
+         -> QueryEntry {
+            entries
+                .entry(x.clone())
+                .or_insert_with(|| match x {
+                    core::GenericAtomTerm::Var(_, v) => {
+                        rb.new_var_named(v.sort.column_ty(rb.egraph()), &v.name)
+                    }
+                    core::GenericAtomTerm::Literal(_, l) => literal_to_entry(rb.egraph(), l),
+                    core::GenericAtomTerm::Global(..) => {
+                        panic!("Globals should have been desugared")
+                    }
+                })
+                .clone()
+        };
         for action in &actions.0 {
             match action {
                 core::GenericCoreAction::Let(span, v, f, args) => {
@@ -3065,48 +3095,91 @@ impl<'a> BackendRule<'a> {
                     let y = match f {
                         ResolvedCall::Func(f) => {
                             let name = f.name.clone();
-                            let f = self.func(f);
-                            let args = self.args(args);
+                            let f = functions[&f.name].backend_id;
+                            let args: Vec<_> =
+                                args.iter().map(|a| resolve_entry(rb, entries, a)).collect();
                             let span = span.clone();
-                            self.rb.lookup(f, &args, move || {
+                            rb.lookup(f, &args, move || {
                                 format!("{span}: lookup of function {name} failed")
                             })
                         }
                         ResolvedCall::Primitive(p) => {
                             let name = p.name().to_owned();
-                            let ctx = self.action_context();
-                            let (p, args, ty) = self.prim(p, args, ctx)?;
+                            let resolved_id = p.external_id(action_ctx);
+                            let mut qe_args: Vec<_> =
+                                args.iter().map(|a| resolve_entry(rb, entries, a)).collect();
+                            if p.name() == "unstable-fn" {
+                                let core::ResolvedAtomTerm::Literal(
+                                    ref span,
+                                    Literal::String(ref fn_name),
+                                ) = args[0]
+                                else {
+                                    return Err(Error::BackendError(
+                                        "expected a string literal as the first argument to `unstable-fn`"
+                                            .to_string(),
+                                    ));
+                                };
+                                let panic_id = rb.new_panic(format!(
+                                    "unstable-fn over `{fn_name}` was applied in a context where its wrapped \
+                                     function is not valid for this call site, if in a rule, add :naive."
+                                ));
+                                let resolved = resolve_function_container_target_with_context(
+                                    rb.egraph(),
+                                    functions,
+                                    type_info,
+                                    fn_name,
+                                    p,
+                                    panic_id,
+                                    action_ctx,
+                                    span,
+                                )?;
+                                qe_args[0] = rb.egraph().base_value_constant(resolved);
+                            }
+                            let ty = p.output().column_ty(rb.egraph());
                             let span = span.clone();
-                            self.rb.call_external_func(p, &args, ty, move || {
-                                format!("{span}: call of primitive {name} failed")
-                            })
+                            if let Some(&op) = type_info.builtin_prim_ops.get(&resolved_id)
+                                && qe_args.len() == op.arity()
+                            {
+                                rb.call_builtin_prim(op, resolved_id, &qe_args, ty, move || {
+                                    format!("{span}: call of primitive {name} failed")
+                                })
+                            } else {
+                                rb.call_external_func(resolved_id, &qe_args, ty, move || {
+                                    format!("{span}: call of primitive {name} failed")
+                                })
+                            }
                         }
                     };
-                    self.entries.insert(v, y.into());
+                    entries.insert(v, y.into());
                 }
                 core::GenericCoreAction::LetAtomTerm(span, v, x) => {
                     let v = core::GenericAtomTerm::Var(span.clone(), v.clone());
-                    let x = self.entry(x);
-                    self.entries.insert(v, x);
+                    let x = resolve_entry(rb, entries, x);
+                    entries.insert(v, x);
                 }
                 core::GenericCoreAction::Set(_, f, xs, y) => match f {
                     ResolvedCall::Primitive(..) => panic!("runtime primitive set!"),
                     ResolvedCall::Func(f) => {
-                        let f = self.func(f);
-                        let args = self.args(xs.iter().chain([y]));
-                        self.rb.set(f, &args)
+                        let f = functions[&f.name].backend_id;
+                        let args: Vec<_> = xs
+                            .iter()
+                            .chain([y])
+                            .map(|a| resolve_entry(rb, entries, a))
+                            .collect();
+                        rb.set(f, &args)
                     }
                 },
                 core::GenericCoreAction::Change(span, change, f, args) => match f {
                     ResolvedCall::Primitive(..) => panic!("runtime primitive change!"),
                     ResolvedCall::Func(f) => {
                         let name = f.name.clone();
-                        let can_subsume = self.functions[&f.name].can_subsume;
-                        let f = self.func(f);
-                        let args = self.args(args);
+                        let can_subsume = functions[&f.name].can_subsume;
+                        let f = functions[&f.name].backend_id;
+                        let args: Vec<_> =
+                            args.iter().map(|a| resolve_entry(rb, entries, a)).collect();
                         match change {
-                            Change::Delete => self.rb.remove(f, &args),
-                            Change::Subsume if can_subsume => self.rb.subsume(f, &args),
+                            Change::Delete => rb.remove(f, &args),
+                            Change::Subsume if can_subsume => rb.subsume(f, &args),
                             Change::Subsume => {
                                 return Err(Error::SubsumeMergeError(name, span.clone()));
                             }
@@ -3114,11 +3187,39 @@ impl<'a> BackendRule<'a> {
                     }
                 },
                 core::GenericCoreAction::Union(_, x, y) => {
-                    let x = self.entry(x);
-                    let y = self.entry(y);
-                    self.rb.union(x, y)
+                    let x = resolve_entry(rb, entries, x);
+                    let y = resolve_entry(rb, entries, y);
+                    rb.union(x, y)
                 }
-                core::GenericCoreAction::Panic(_, message) => self.rb.panic(message.clone()),
+                core::GenericCoreAction::Panic(_, message) => rb.panic(message.clone()),
+                core::GenericCoreAction::If(_span, cond, then_actions, else_actions) => {
+                    let cond_entry = resolve_entry(rb, entries, cond);
+                    let mut then_entries = entries.clone();
+                    let mut else_entries = entries.clone();
+                    rb.branch(
+                        cond_entry,
+                        |rb| {
+                            Self::compile_actions(
+                                rb,
+                                functions,
+                                type_info,
+                                read_contexts,
+                                &mut then_entries,
+                                then_actions,
+                            )
+                        },
+                        |rb| {
+                            Self::compile_actions(
+                                rb,
+                                functions,
+                                type_info,
+                                read_contexts,
+                                &mut else_entries,
+                                else_actions,
+                            )
+                        },
+                    )?;
+                }
             }
         }
         Ok(())
@@ -3785,5 +3886,229 @@ mod tests {
                 "#,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn test_if_action_short_circuit_and_scoping() {
+        let mut egraph = EGraph::default();
+        egraph
+            .parse_and_run_program(
+                None,
+                r#"
+                (function inp (i64) i64 :no-merge)
+                (function out_i (i64) i64 :merge new)
+                (function out_s (i64) String :merge new)
+                (function ran_side (i64) i64 :merge new)
+
+                ;; Populate 40 rows so this rule exercises the vectorized (> 32) batch path,
+                ;; plus test 1-row scalar path via a second rule.
+                (set (inp 0) 0)
+                (set (inp 1) 1)
+                (set (inp 2) 2)
+                (set (inp 3) 3)
+                (set (inp 4) 4)
+                (set (inp 5) 5)
+                (set (inp 6) 6)
+                (set (inp 7) 7)
+                (set (inp 8) 8)
+                (set (inp 9) 9)
+                (set (inp 10) 10)
+                (set (inp 11) 11)
+                (set (inp 12) 12)
+                (set (inp 13) 13)
+                (set (inp 14) 14)
+                (set (inp 15) 15)
+                (set (inp 16) 16)
+                (set (inp 17) 17)
+                (set (inp 18) 18)
+                (set (inp 19) 19)
+                (set (inp 20) 20)
+                (set (inp 21) 21)
+                (set (inp 22) 22)
+                (set (inp 23) 23)
+                (set (inp 24) 24)
+                (set (inp 25) 25)
+                (set (inp 26) 26)
+                (set (inp 27) 27)
+                (set (inp 28) 28)
+                (set (inp 29) 29)
+                (set (inp 30) 30)
+                (set (inp 31) 31)
+                (set (inp 32) 32)
+                (set (inp 33) 33)
+                (set (inp 34) 34)
+                (set (inp 35) 35)
+                (set (inp 36) 36)
+                (set (inp 37) 37)
+                (set (inp 38) 38)
+                (set (inp 39) 39)
+
+                ;; Sibling branches bind `tmp` with DIFFERENT sorts (i64 vs String),
+                ;; and untaken branches contain panics / div-by-zero that must NOT run!
+                (rule ((= v (inp k)))
+                      ((if (bool-= (& v 1) 0)
+                           ((let tmp (+ v 100))
+                            (if (bool-< v 0)
+                                ((panic "nested untaken must not run"))
+                                ((set (out_i k) tmp))))
+                           ((let tmp "odd")
+                            (set (out_s k) tmp)
+                            (if (bool-= v 999)
+                                ((let bad (/ 1 0)) (set (ran_side k) bad)))))))
+                (run 1)
+                (check (= (out_i 0) 100))
+                (check (= (out_i 38) 138))
+                (check (= (out_s 1) "odd"))
+                (check (= (out_s 39) "odd"))
+                (fail (check (= (out_i 1) 101)))
+                (fail (check (= (out_s 0) "odd")))
+
+                ;; Top-level standalone if action
+                (if (bool-= 1 1)
+                    ((set (ran_side 7) 42))
+                    ((panic "top-level untaken")))
+                (check (= (ran_side 7) 42))
+                "#,
+            )
+            .unwrap();
+
+        // Branch-local `let` must NOT leak outside `if`.
+        let mut leak = EGraph::default();
+        assert!(
+            leak.parse_and_run_program(
+                None,
+                r#"
+                (function f () i64 :merge new)
+                (rule ((= x 1))
+                      ((if (bool-= x 1) ((let y 2)) ((let y 3)))
+                       (set (f) y)))
+                "#,
+            )
+            .is_err()
+        );
+
+        // Redefining an outer variable inside a branch must fail.
+        let mut redef = EGraph::default();
+        assert!(
+            redef
+                .parse_and_run_program(
+                    None,
+                    r#"
+                    (function f () i64 :merge new)
+                    (rule ((= x 1))
+                          ((if (bool-= x 1) ((let x 2) (set (f) x)) ())))
+                    "#,
+                )
+                .is_err()
+        );
+
+        // Proof encoding must cleanly reject `if` actions.
+        let mut proof_eg = EGraph::new_with_proofs();
+        assert!(
+            proof_eg
+                .parse_and_run_program(
+                    None,
+                    r#"
+                    (function f () i64 :merge new)
+                    (if (bool-= 1 1) ((set (f) 1)) ((set (f) 2)))
+                    "#,
+                )
+                .is_err()
+        );
+
+        // Vectorized (> 32 matches) `if`: if `then` triggers early stop (panic),
+        // skipped `else` rows must NOT run post-`if` actions.
+        let mut stop_eg = EGraph::default();
+        let mut prog = String::from(
+            "(function inp (i64) i64 :no-merge)\n(function post (i64) i64 :merge new)\n",
+        );
+        for i in 0..40 {
+            prog.push_str(&format!("(set (inp {i}) {i})\n"));
+        }
+        prog.push_str(
+            r#"
+            (rule ((= v (inp k)))
+                  ((if (bool-= (& v 1) 0)
+                       ((panic "stop in then"))
+                       ((set (post k) 1)))
+                   (set (post k) 999)))
+            "#,
+        );
+        stop_eg.parse_and_run_program(None, &prog).unwrap();
+        assert!(stop_eg.parse_and_run_program(None, "(run 1)").is_err());
+        // No odd row should have received the post-if write (999) after early stop.
+        assert!(
+            stop_eg
+                .parse_and_run_program(None, "(check (= (post 1) 999))")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_builtin_primop_edge_cases() {
+        let mut egraph = EGraph::default();
+        egraph
+            .parse_and_run_program(
+                None,
+                r#"
+                (function res (i64) i64 :merge new)
+                (function bres (i64) bool :merge new)
+                (function trigger (i64) i64 :no-merge)
+                (set (trigger 0) 4611686018427387903) ;; 2^62 - 1 (max unboxed signed 63-bit)
+                (rule ((= max_unboxed (trigger 0)))
+                      ((let crossed (+ max_unboxed 1)) ;; 2^62 -> boxed/interned!
+                       (set (res 0) crossed)
+                       (let back (- crossed 1))        ;; boxed -> unboxed
+                       (set (res 1) back)
+                       (let max_i64 9223372036854775807)
+                       (let max_minus_1 (- max_i64 1))
+                       (set (res 2) (+ max_minus_1 1))
+                       (set (res 3) (if-i64 true max_i64 0))
+                       (set (bres 0) (bool-= crossed 4611686018427387904))
+                       (set (bres 1) (bool-< (- 0 1) 0))
+                       (set (bres 2) (or false false true)) ;; 3-arg variadic or
+                       (set (bres 3) (or false true))))     ;; 2-arg builtin or
+                (run 1)
+                (check (= (res 0) 4611686018427387904))
+                (check (= (res 1) 4611686018427387903))
+                (check (= (res 2) 9223372036854775807))
+                (check (= (res 3) 9223372036854775807))
+                (check (= (bres 0) true))
+                (check (= (bres 1) true))
+                (check (= (bres 2) true))
+                (check (= (bres 3) true))
+                "#,
+            )
+            .unwrap();
+
+        // Overflow and invalid shift must still fail (panic via fallback).
+        let mut ovf = EGraph::default();
+        assert!(
+            ovf.parse_and_run_program(
+                None,
+                r#"
+                (function f () i64 :merge new)
+                (function t () i64 :no-merge)
+                (set (t) 9223372036854775807)
+                (rule ((= x (t))) ((set (f) (+ x 1))))
+                (run 1)
+                "#,
+            )
+            .is_err()
+        );
+        let mut sh = EGraph::default();
+        assert!(
+            sh.parse_and_run_program(
+                None,
+                r#"
+                (function f () i64 :merge new)
+                (function t () i64 :no-merge)
+                (set (t) 64)
+                (rule ((= s (t))) ((set (f) (<< 1 s))))
+                (run 1)
+                "#,
+            )
+            .is_err()
+        );
     }
 }

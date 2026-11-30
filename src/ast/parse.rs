@@ -985,6 +985,56 @@ impl Parser {
                 [message] => vec![Action::Panic(span, message.expect_string("error message")?)],
                 _ => return error!(span, "usage: (panic <string>)"),
             },
+            "if" => match tail {
+                [cond, then_sexp] => {
+                    let cond = self.parse_expr(cond)?;
+                    let then_actions = map_fallible(
+                        then_sexp.expect_list("then actions")?,
+                        self,
+                        Self::parse_action,
+                    )?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    vec![Action::If(
+                        span,
+                        cond,
+                        Actions::new(then_actions),
+                        Actions::default(),
+                    )]
+                }
+                [cond, then_sexp, else_sexp] => {
+                    let cond = self.parse_expr(cond)?;
+                    let then_actions = map_fallible(
+                        then_sexp.expect_list("then actions")?,
+                        self,
+                        Self::parse_action,
+                    )?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    let else_actions = map_fallible(
+                        else_sexp.expect_list("else actions")?,
+                        self,
+                        Self::parse_action,
+                    )?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    vec![Action::If(
+                        span,
+                        cond,
+                        Actions::new(then_actions),
+                        Actions::new(else_actions),
+                    )]
+                }
+                _ => {
+                    return error!(
+                        span,
+                        "usage: (if <cond-expr> (<then-action>*) [(<else-action>*)])"
+                    );
+                }
+            },
             _ => vec![Action::Expr(span, self.parse_expr(sexp)?)],
         })
     }

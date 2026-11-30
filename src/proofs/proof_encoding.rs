@@ -1171,6 +1171,9 @@ impl<'a> ProofInstrumentor<'a> {
             ResolvedAction::Expr(_span, generic_expr) => {
                 self.instrument_action_expr(generic_expr, &mut res, justification);
             }
+            ResolvedAction::If(..) => {
+                unreachable!("if actions are rejected by command_supports_proof_encoding")
+            }
         }
 
         res

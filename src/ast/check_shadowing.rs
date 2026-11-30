@@ -135,10 +135,23 @@ impl Names {
     }
 
     fn check_shadowing_action(&mut self, action: &ResolvedAction) -> Result<(), Error> {
-        if let ResolvedAction::Let(span, name, _args) = action {
-            self.check_pattern_name(&name.name, span)
-        } else {
-            Ok(())
+        match action {
+            ResolvedAction::Let(span, name, _args) => self.check_pattern_name(&name.name, span),
+            ResolvedAction::If(_, _, then_actions, else_actions) => {
+                self.with_scope(|names| {
+                    for a in then_actions.iter() {
+                        names.check_shadowing_action(a)?;
+                    }
+                    Ok(())
+                })?;
+                self.with_scope(|names| {
+                    for a in else_actions.iter() {
+                        names.check_shadowing_action(a)?;
+                    }
+                    Ok(())
+                })
+            }
+            _ => Ok(()),
         }
     }
 }

@@ -78,6 +78,13 @@ where
     Union(Span, GenericExpr<Head, Leaf>, GenericExpr<Head, Leaf>),
     Panic(Span, String),
     Expr(Span, GenericExpr<Head, Leaf>),
+    /// Short-circuiting conditional action: `(if <cond> (<then>*) (<else>*))`.
+    If(
+        Span,
+        GenericExpr<Head, Leaf>,
+        GenericActions<Head, Leaf>,
+        GenericActions<Head, Leaf>,
+    ),
 }
 
 /// How a rule is evaluated. The three modes are mutually exclusive, so they

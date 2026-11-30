@@ -41,6 +41,7 @@ pub(crate) mod rule;
 #[cfg(test)]
 mod tests;
 
+pub use core_relations::BuiltinPrimOp;
 pub use rule::{Function, QueryEntry, RuleBuilder};
 use thiserror::Error;
 

@@ -974,7 +974,7 @@ impl Database {
         };
 
         for (drive_id, drive_atom, drive_sub, probe_id, probe_atom) in candidates {
-            if drive_sub.size() > 4 {
+            if drive_sub.size() > 32 {
                 continue;
             }
             let probe_info = &self.tables[probe_atom.table];
@@ -1011,7 +1011,7 @@ impl Database {
                 continue;
             }
 
-            // Scan the tiny driving subset (`<= 4` entries) and filter live rows against all
+            // Scan the tiny driving subset (`<= 32` entries) and filter live rows against all
             // constraints on `drive_id`. If more than 1 live row matches, fall back to Free Join
             // to guarantee exact deduplication semantics.
             let drive_table = &self.tables[drive_atom.table].table;

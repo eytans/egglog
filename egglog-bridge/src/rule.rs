@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::core_relations;
 use crate::core_relations::{
-    ColumnId, Constraint, CounterId, ExternalFunctionId, PlanStrategy, QueryBuilder,
+    BuiltinPrimOp, ColumnId, Constraint, CounterId, ExternalFunctionId, PlanStrategy, QueryBuilder,
     RuleBuilder as CoreRuleBuilder, RuleSetBuilder, TableId, Value, WriteVal,
 };
 use crate::numeric_id::{DenseIdMap, NumericId, define_id};
@@ -399,6 +399,69 @@ impl RuleBuilder<'_> {
             Ok(())
         }));
         res
+    }
+
+    /// Call a built-in scalar `i64`/`bool` primitive op with exact fallback to `func` and
+    /// panic on failure.
+    pub fn call_builtin_prim(
+        &mut self,
+        op: BuiltinPrimOp,
+        func: ExternalFunctionId,
+        args: &[QueryEntry],
+        ret_ty: ColumnTy,
+        panic_msg: impl FnOnce() -> String + 'static + Send,
+    ) -> Variable {
+        let args = args.to_vec();
+        let res = self.new_var(ret_ty);
+        let panic_fn = self.egraph.new_panic_lazy(panic_msg);
+        self.query.add_rule.push(Box::new(move |inner, rb| {
+            let args = inner.convert_all(&args);
+            let var = rb.call_prim_op(op, &args, func, Some(panic_fn))?;
+            inner.mapping.insert(res.id, var.into());
+            Ok(())
+        }));
+        res
+    }
+
+    /// Short-circuiting conditional branch on a boolean `QueryEntry`.
+    pub fn branch<E>(
+        &mut self,
+        cond: QueryEntry,
+        then_fn: impl FnOnce(&mut Self) -> std::result::Result<(), E>,
+        else_fn: impl FnOnce(&mut Self) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let saved = std::mem::take(&mut self.query.add_rule);
+        let then_res = then_fn(self);
+        let then_cbs = std::mem::take(&mut self.query.add_rule);
+        let else_res = if then_res.is_ok() {
+            else_fn(self)
+        } else {
+            Ok(())
+        };
+        let else_cbs = std::mem::take(&mut self.query.add_rule);
+        self.query.add_rule = saved;
+        then_res?;
+        else_res?;
+        self.query.add_rule.push(Box::new(move |inner, rb| {
+            let cond_val = inner.convert(&cond);
+            rb.branch(
+                cond_val,
+                inner,
+                |inner, rb| {
+                    for cb in &then_cbs {
+                        cb(inner, rb)?;
+                    }
+                    Ok(())
+                },
+                |inner, rb| {
+                    for cb in &else_cbs {
+                        cb(inner, rb)?;
+                    }
+                    Ok(())
+                },
+            )
+        }));
+        Ok(())
     }
 
     /// Add the given table atom to query. As elsewhere in the crate, the last

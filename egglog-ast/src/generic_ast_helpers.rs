@@ -152,6 +152,23 @@ where
                 write!(f, "(panic {})", Literal::String(msg.clone()))
             }
             GenericAction::Expr(_, e) => write!(f, "{e}"),
+            GenericAction::If(_, cond, then_actions, else_actions) => {
+                write!(f, "(if {cond} (")?;
+                for (i, a) in then_actions.0.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " ")?;
+                    }
+                    write!(f, "{a}")?;
+                }
+                write!(f, ") (")?;
+                for (i, a) in else_actions.0.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " ")?;
+                    }
+                    write!(f, "{a}")?;
+                }
+                write!(f, "))")
+            }
         }
     }
 }
@@ -291,12 +308,31 @@ where
         Self(self.0.into_iter().map(|a| a.visit_exprs(f)).collect())
     }
 
-    /// Rewrites each action in the collection with the provided closure.
+    /// Rewrites each action in the collection (recursing into nested `If` blocks)
+    /// with the provided closure.
     pub fn visit_actions(
         self,
         f: &mut impl FnMut(GenericAction<Head, Leaf>) -> GenericAction<Head, Leaf>,
     ) -> Self {
-        Self(self.0.into_iter().map(f).collect())
+        Self(
+            self.0
+                .into_iter()
+                .map(|a| {
+                    let a = match a {
+                        GenericAction::If(span, cond, then_actions, else_actions) => {
+                            GenericAction::If(
+                                span,
+                                cond,
+                                then_actions.visit_actions(f),
+                                else_actions.visit_actions(f),
+                            )
+                        }
+                        other => other,
+                    };
+                    f(a)
+                })
+                .collect(),
+        )
     }
 
     pub fn new(actions: Vec<GenericAction<Head, Leaf>>) -> Self {
@@ -362,6 +398,11 @@ where
             }
             GenericAction::Panic(..) => {}
             GenericAction::Expr(_, expr) => expr.visit_vars(f),
+            GenericAction::If(_, cond, then_actions, else_actions) => {
+                cond.visit_vars(f);
+                then_actions.visit_vars(f);
+                else_actions.visit_vars(f);
+            }
         }
     }
 
@@ -394,6 +435,24 @@ where
             }
             GenericAction::Panic(span, msg) => GenericAction::Panic(span.clone(), msg.clone()),
             GenericAction::Expr(span, e) => GenericAction::Expr(span.clone(), f(e)),
+            GenericAction::If(span, cond, then_actions, else_actions) => GenericAction::If(
+                span.clone(),
+                f(cond),
+                GenericActions(
+                    then_actions
+                        .0
+                        .iter()
+                        .map(|a| a.map_exprs(f))
+                        .collect(),
+                ),
+                GenericActions(
+                    else_actions
+                        .0
+                        .iter()
+                        .map(|a| a.map_exprs(f))
+                        .collect(),
+                ),
+            ),
         }
     }
 
@@ -421,6 +480,12 @@ where
             }
             GenericAction::Panic(span, msg) => GenericAction::Panic(span, msg),
             GenericAction::Expr(span, e) => GenericAction::Expr(span, e.visit_exprs(f)),
+            GenericAction::If(span, cond, then_actions, else_actions) => GenericAction::If(
+                span,
+                cond.visit_exprs(f),
+                then_actions.visit_exprs(f),
+                else_actions.visit_exprs(f),
+            ),
         }
     }
 
@@ -463,6 +528,24 @@ where
             GenericAction::Panic(span, msg) => GenericAction::Panic(span, msg.clone()),
             GenericAction::Expr(span, e) => {
                 GenericAction::Expr(span, e.subst_leaf(&mut fvar_expr!()))
+            }
+            GenericAction::If(span, cond, then_actions, else_actions) => {
+                let cond = cond.subst_leaf(&mut fvar_expr!());
+                let then_actions = GenericActions(
+                    then_actions
+                        .0
+                        .into_iter()
+                        .map(|a| a.map_def_use(fvar))
+                        .collect(),
+                );
+                let else_actions = GenericActions(
+                    else_actions
+                        .0
+                        .into_iter()
+                        .map(|a| a.map_def_use(fvar))
+                        .collect(),
+                );
+                GenericAction::If(span, cond, then_actions, else_actions)
             }
         }
     }
@@ -509,6 +592,12 @@ where
             GenericAction::Expr(span, expr) => {
                 GenericAction::Expr(span, expr.map_symbols(head, leaf))
             }
+            GenericAction::If(span, cond, then_actions, else_actions) => GenericAction::If(
+                span,
+                cond.map_symbols(head, leaf),
+                then_actions.map_symbols(head, leaf),
+                else_actions.map_symbols(head, leaf),
+            ),
         }
     }
 

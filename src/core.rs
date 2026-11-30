@@ -494,6 +494,12 @@ pub enum GenericCoreAction<Head, Leaf> {
     Change(Span, Change, Head, Vec<GenericAtomTerm<Leaf>>),
     Union(Span, GenericAtomTerm<Leaf>, GenericAtomTerm<Leaf>),
     Panic(Span, String),
+    If(
+        Span,
+        GenericAtomTerm<Leaf>,
+        GenericCoreActions<Head, Leaf>,
+        GenericCoreActions<Head, Leaf>,
+    ),
 }
 
 pub type CoreAction = GenericCoreAction<String, String>;
@@ -570,6 +576,11 @@ where
                     add_from_atom(&mut free_vars, at1);
                 }
                 GenericCoreAction::Panic(_span, _) => {}
+                GenericCoreAction::If(_span, cond, then_actions, else_actions) => {
+                    free_vars.extend(then_actions.get_free_vars());
+                    free_vars.extend(else_actions.get_free_vars());
+                    add_from_atom(&mut free_vars, cond);
+                }
             }
         }
         free_vars
@@ -771,6 +782,41 @@ where
                     mapped_actions
                         .0
                         .push(GenericAction::Expr(span.clone(), mapped_expr));
+                }
+                GenericAction::If(span, cond, then_actions, else_actions) => {
+                    let mapped_cond = cond.to_core_actions(ctx, &mut norm_actions)?;
+                    let cond_atom = mapped_cond.get_corresponding_var_or_lit(typeinfo);
+
+                    let mut then_binding = ctx.binding.clone();
+                    let mut then_ctx = CoreActionContext::new(
+                        typeinfo,
+                        &mut then_binding,
+                        ctx.fresh_gen,
+                        union_to_set_optimization,
+                    );
+                    let (norm_then, mapped_then) = then_actions.to_core_actions(&mut then_ctx)?;
+
+                    let mut else_binding = ctx.binding.clone();
+                    let mut else_ctx = CoreActionContext::new(
+                        typeinfo,
+                        &mut else_binding,
+                        ctx.fresh_gen,
+                        union_to_set_optimization,
+                    );
+                    let (norm_else, mapped_else) = else_actions.to_core_actions(&mut else_ctx)?;
+
+                    norm_actions.push(GenericCoreAction::If(
+                        span.clone(),
+                        cond_atom,
+                        norm_then,
+                        norm_else,
+                    ));
+                    mapped_actions.0.push(GenericAction::If(
+                        span.clone(),
+                        mapped_cond,
+                        mapped_then,
+                        mapped_else,
+                    ));
                 }
             }
         }

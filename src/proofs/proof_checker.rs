@@ -149,6 +149,12 @@ pub(crate) fn process_actions(
             GenericAction::Change(_, _, _, _) => {
                 // Changes do not create propositions
             }
+            GenericAction::If(_, _, _, _) => {
+                return Err(ProofCheckErrorKind::UnsupportedAction(
+                    "if actions are not supported in proof checking".to_string(),
+                )
+                .into());
+            }
         }
     }
 
@@ -288,6 +294,9 @@ impl From<ProofCheckErrorKind> for ProofCheckError {
 /// The kinds of errors that can occur during proof checking
 #[derive(Debug, Clone, Error)]
 pub enum ProofCheckErrorKind {
+    /// Action form is not supported in proof checking
+    #[error("Unsupported action in proof checking: {0}")]
+    UnsupportedAction(String),
     /// The proof claims terms are equal but they don't match the actual terms
     #[error(
         "Proof {proof_id} claims to prove {expected_lhs:?} = {expected_rhs:?}, but actually proves {actual_lhs:?} = {actual_rhs:?}"

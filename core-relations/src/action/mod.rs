@@ -40,6 +40,148 @@ pub(crate) mod mask;
 #[cfg(test)]
 mod tests;
 
+/// Built-in unboxed scalar operations for common `i64`/`bool` primitives.
+///
+/// In scalar execution, these operate directly on unboxed 63-bit signed `i64`
+/// and `bool` `Value`s without virtual dispatch. Whenever an operand is boxed
+/// (bit 63 set), an arithmetic/shift operation overflows or leaves the unboxed
+/// 63-bit range, or an operation fails, execution falls back transparently to
+/// `func` (and `on_fail` if present) for exact semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinPrimOp {
+    AddI64,
+    SubI64,
+    MulI64,
+    BitAndI64,
+    BitOrI64,
+    BitXorI64,
+    ShlI64,
+    ShrI64,
+    NotI64,
+    EqI64,
+    LtI64,
+    GtI64,
+    LeI64,
+    GeI64,
+    NotBool,
+    AndBool,
+    OrBool,
+    XorBool,
+    IfI64,
+    IfBool,
+}
+
+impl BuiltinPrimOp {
+    /// Expected number of arguments for this built-in operation.
+    pub const fn arity(self) -> usize {
+        match self {
+            BuiltinPrimOp::NotI64 | BuiltinPrimOp::NotBool => 1,
+            BuiltinPrimOp::AddI64
+            | BuiltinPrimOp::SubI64
+            | BuiltinPrimOp::MulI64
+            | BuiltinPrimOp::BitAndI64
+            | BuiltinPrimOp::BitOrI64
+            | BuiltinPrimOp::BitXorI64
+            | BuiltinPrimOp::ShlI64
+            | BuiltinPrimOp::ShrI64
+            | BuiltinPrimOp::EqI64
+            | BuiltinPrimOp::LtI64
+            | BuiltinPrimOp::GtI64
+            | BuiltinPrimOp::LeI64
+            | BuiltinPrimOp::GeI64
+            | BuiltinPrimOp::AndBool
+            | BuiltinPrimOp::OrBool
+            | BuiltinPrimOp::XorBool => 2,
+            BuiltinPrimOp::IfI64 | BuiltinPrimOp::IfBool => 3,
+        }
+    }
+}
+
+#[inline(always)]
+fn try_unbox_i64_fast(val: Value) -> Option<i64> {
+    let rep = val.rep();
+    if (rep >> 63) == 0 {
+        Some(((rep << 1) as i64) >> 1)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn try_box_i64_fast(v: i64) -> Option<Value> {
+    if ((v << 1) >> 1) == v {
+        Some(Value::new((v as u64) & ((1u64 << 63) - 1)))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn eval_builtin_prim_scalar(op: BuiltinPrimOp, a: Value, b: Value, c: Value) -> Option<Value> {
+    match op {
+        BuiltinPrimOp::AddI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            try_box_i64_fast(x.checked_add(y)?)
+        }
+        BuiltinPrimOp::SubI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            try_box_i64_fast(x.checked_sub(y)?)
+        }
+        BuiltinPrimOp::MulI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            try_box_i64_fast(x.checked_mul(y)?)
+        }
+        BuiltinPrimOp::BitAndI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            try_box_i64_fast(x & y)
+        }
+        BuiltinPrimOp::BitOrI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            try_box_i64_fast(x | y)
+        }
+        BuiltinPrimOp::BitXorI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            try_box_i64_fast(x ^ y)
+        }
+        BuiltinPrimOp::ShlI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            let s = u32::try_from(y).ok()?;
+            try_box_i64_fast(x.checked_shl(s)?)
+        }
+        BuiltinPrimOp::ShrI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            let s = u32::try_from(y).ok()?;
+            try_box_i64_fast(x.checked_shr(s)?)
+        }
+        BuiltinPrimOp::NotI64 => try_box_i64_fast(!try_unbox_i64_fast(a)?),
+        BuiltinPrimOp::EqI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            Some(Value::new(u64::from(x == y)))
+        }
+        BuiltinPrimOp::LtI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            Some(Value::new(u64::from(x < y)))
+        }
+        BuiltinPrimOp::GtI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            Some(Value::new(u64::from(x > y)))
+        }
+        BuiltinPrimOp::LeI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            Some(Value::new(u64::from(x <= y)))
+        }
+        BuiltinPrimOp::GeI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            Some(Value::new(u64::from(x >= y)))
+        }
+        BuiltinPrimOp::NotBool => Some(Value::new(u64::from(a.rep() == 0))),
+        BuiltinPrimOp::AndBool => Some(Value::new(u64::from(a.rep() != 0 && b.rep() != 0))),
+        BuiltinPrimOp::OrBool => Some(Value::new(u64::from(a.rep() != 0 || b.rep() != 0))),
+        BuiltinPrimOp::XorBool => Some(Value::new(u64::from((a.rep() != 0) ^ (b.rep() != 0)))),
+        BuiltinPrimOp::IfI64 | BuiltinPrimOp::IfBool => Some(if a.rep() != 0 { b } else { c }),
+    }
+}
+
 /// A representation of a value within a query or rule.
 ///
 /// A QueryEntry is either a variable bound in a join, or an untyped constant.
@@ -814,10 +956,13 @@ impl ExecutionState<'_> {
         // Vectorized execution for larger batch sizes
         let mut mask = with_pool_set(|ps| Mask::new(0..bindings.matches, ps));
         for instr in instrs {
-            if mask.is_empty() {
+            if mask.is_empty() || self.should_stop() {
                 return 0;
             }
             self.run_instr(&mut mask, instr, bindings);
+        }
+        if self.should_stop() {
+            return 0;
         }
         mask.count_ones()
     }
@@ -1053,6 +1198,61 @@ impl ExecutionState<'_> {
                 Instr::ReadCounter { counter, dst } => {
                     let ctr_val = Value::from_usize(self.read_counter(*counter));
                     set_var(vars, *dst, ctr_val);
+                }
+                Instr::Branch {
+                    cond,
+                    then_instrs,
+                    else_instrs,
+                } => {
+                    let branch_instrs = if eval_entry(vars, *cond).rep() != 0 {
+                        then_instrs
+                    } else {
+                        else_instrs
+                    };
+                    if !branch_instrs.is_empty()
+                        && self.run_instrs_scalar(branch_instrs, vars) == 0
+                    {
+                        return 0;
+                    }
+                }
+                Instr::PrimOp {
+                    op,
+                    args,
+                    arity,
+                    dst,
+                    func,
+                    on_fail,
+                } => {
+                    let n = *arity as usize;
+                    let a = eval_entry(vars, args[0]);
+                    let b = if n >= 2 {
+                        eval_entry(vars, args[1])
+                    } else {
+                        Value::stale()
+                    };
+                    let c = if n >= 3 {
+                        eval_entry(vars, args[2])
+                    } else {
+                        Value::stale()
+                    };
+                    let res = match eval_builtin_prim_scalar(*op, a, b, c) {
+                        Some(v) => v,
+                        None => {
+                            let evaled = [a, b, c];
+                            match self.db.external_funcs[*func].invoke(self, &evaled[..n]) {
+                                Some(v) => v,
+                                None => match on_fail {
+                                    Some(f2) => match self.db.external_funcs[*f2].invoke(self, &[])
+                                    {
+                                        Some(v) => v,
+                                        None => return 0,
+                                    },
+                                    None => return 0,
+                                },
+                            }
+                        }
+                    };
+                    set_var(vars, *dst, res);
                 }
             }
         }
@@ -1318,6 +1518,111 @@ impl ExecutionState<'_> {
                 vals.resize(bindings.matches, ctr_val);
                 bindings.insert(*dst, &vals);
             }
+            Instr::Branch {
+                cond,
+                then_instrs,
+                else_instrs,
+            } => match cond {
+                QueryEntry::Const(c) => {
+                    let branch_instrs = if c.rep() != 0 {
+                        then_instrs
+                    } else {
+                        else_instrs
+                    };
+                    for sub in branch_instrs {
+                        if mask.is_empty() || self.should_stop() {
+                            if self.should_stop() {
+                                mask.clear();
+                            }
+                            break;
+                        }
+                        self.run_instr(mask, sub, bindings);
+                    }
+                    if self.should_stop() {
+                        mask.clear();
+                    }
+                }
+                QueryEntry::Var(v) => {
+                    let mut then_mask = mask.clone();
+                    then_mask.iter(&bindings[*v]).retain(|val| val.rep() != 0);
+                    let mut else_mask = then_mask.clone();
+                    else_mask.symmetric_difference(mask);
+                    if !then_mask.is_empty() {
+                        for sub in then_instrs {
+                            if then_mask.is_empty() || self.should_stop() {
+                                break;
+                            }
+                            self.run_instr(&mut then_mask, sub, bindings);
+                        }
+                    }
+                    if self.should_stop() {
+                        mask.clear();
+                        return;
+                    }
+                    if !else_mask.is_empty() {
+                        for sub in else_instrs {
+                            if else_mask.is_empty() || self.should_stop() {
+                                break;
+                            }
+                            self.run_instr(&mut else_mask, sub, bindings);
+                        }
+                    }
+                    if self.should_stop() {
+                        mask.clear();
+                        return;
+                    }
+                    then_mask.union(&else_mask);
+                    *mask = then_mask;
+                }
+            },
+            Instr::PrimOp {
+                args,
+                arity,
+                dst,
+                func,
+                on_fail,
+                ..
+            } => {
+                let arg_slice = &args[..*arity as usize];
+                match on_fail {
+                    None => {
+                        invoke_batch(
+                            self.db.external_funcs[*func].as_ref(),
+                            self,
+                            mask,
+                            bindings,
+                            arg_slice,
+                            *dst,
+                        );
+                    }
+                    Some(f2) => {
+                        let mut f1_result = mask.clone();
+                        invoke_batch(
+                            self.db.external_funcs[*func].as_ref(),
+                            self,
+                            &mut f1_result,
+                            bindings,
+                            arg_slice,
+                            *dst,
+                        );
+                        let mut to_call_f2 = f1_result.clone();
+                        to_call_f2.symmetric_difference(mask);
+                        if to_call_f2.is_empty() {
+                            return;
+                        }
+                        invoke_batch_assign(
+                            self.db.external_funcs[*f2].as_ref(),
+                            self,
+                            &mut to_call_f2,
+                            bindings,
+                            &[],
+                            *dst,
+                        );
+                        f1_result.union(&to_call_f2);
+                        *mask = f1_result;
+                    }
+                }
+            }
         }
     }
 }
@@ -1425,5 +1730,23 @@ pub(crate) enum Instr {
         counter: CounterId,
         /// The variable to write the value to.
         dst: Variable,
+    },
+
+    /// Short-circuiting conditional branch on a boolean `QueryEntry` (`rep() != 0`).
+    Branch {
+        cond: QueryEntry,
+        then_instrs: Vec<Instr>,
+        else_instrs: Vec<Instr>,
+    },
+
+    /// Fast inline scalar execution for built-in `i64`/`bool` primitives, with
+    /// exact fallback to `func` (and optional `on_fail` zero-arg fallback/panic).
+    PrimOp {
+        op: BuiltinPrimOp,
+        args: [QueryEntry; 3],
+        arity: u8,
+        dst: Variable,
+        func: ExternalFunctionId,
+        on_fail: Option<ExternalFunctionId>,
     },
 }

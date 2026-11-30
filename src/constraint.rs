@@ -683,6 +683,12 @@ impl Assignment<AtomTerm, ArcSort> {
                 span.clone(),
                 self.annotate_expr(expr, typeinfo, ctx)?,
             )),
+            GenericAction::If(span, cond, then_actions, else_actions) => Ok(ResolvedAction::If(
+                span.clone(),
+                self.annotate_expr(cond, typeinfo, ctx)?,
+                self.annotate_actions(then_actions, typeinfo, ctx)?,
+                self.annotate_actions(else_actions, typeinfo, ctx)?,
+            )),
         }
     }
 
@@ -763,6 +769,10 @@ impl Problem<AtomTerm, ArcSort> {
                 }
                 CoreAction::LetAtomTerm(span, v, _) => {
                     self.range.insert(AtomTerm::Var(span.clone(), v.clone()));
+                }
+                CoreAction::If(_, _, then_actions, else_actions) => {
+                    self.add_actions(then_actions, typeinfo, symbol_gen, ctx)?;
+                    self.add_actions(else_actions, typeinfo, symbol_gen, ctx)?;
                 }
                 _ => (),
             }
@@ -848,6 +858,17 @@ impl CoreAction {
                 at.clone(),
             )))
             .collect()),
+            CoreAction::If(span, cond, _, _) => {
+                let bool_sort = typeinfo
+                    .get_sort_by_name("bool")
+                    .ok_or_else(|| TypeError::UndefinedSort("bool".to_string(), span.clone()))?
+                    .clone();
+                Ok(
+                    get_literal_and_global_constraints(std::slice::from_ref(cond), typeinfo)
+                        .chain(once(constraint::assign(cond.clone(), bool_sort)))
+                        .collect(),
+                )
+            }
         }
     }
 }

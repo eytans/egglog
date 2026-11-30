@@ -218,6 +218,8 @@ pub struct TypeInfo {
     pub(crate) non_unionable_sorts: HashSet<String>,
     /// Function declarations hidden from user-facing table listings.
     pub(crate) hidden_functions: HashSet<String>,
+    /// Optional fast-path scalar bytecode op for built-in `i64`/`bool` primitives.
+    pub(crate) builtin_prim_ops: HashMap<ExternalFunctionId, egglog_bridge::BuiltinPrimOp>,
 }
 
 // These methods need to be on the `EGraph` in order to
@@ -377,6 +379,18 @@ impl EGraph {
                 validator,
                 context_ids,
             });
+    }
+
+    pub(crate) fn register_builtin_prim_op(
+        &mut self,
+        name: &str,
+        op: egglog_bridge::BuiltinPrimOp,
+    ) {
+        if let Some(prim) = self.type_info.primitives.get(name).and_then(|v| v.last()) {
+            for id in prim.context_ids.values().flatten() {
+                self.type_info.builtin_prim_ops.insert(*id, op);
+            }
+        }
     }
 }
 
@@ -920,10 +934,14 @@ impl TypeInfo {
         problem.add_query(&query, self, query_ctx)?;
 
         let mut binding = query.get_vars();
+        let (renamed_head, branch_renames) =
+            rename_branch_lets(head, &binding, symbol_gen);
         // We lower to core actions with `union_to_set_optimization`
         // later in the pipeline. For typechecking we do not need it.
         let mut ctx = CoreActionContext::new(self, &mut binding, symbol_gen, false);
-        let (actions, mapped_action) = head.to_core_actions(&mut ctx)?;
+        let (actions, mapped_action) = renamed_head.to_core_actions(&mut ctx).map_err(|e| {
+            restore_type_error_var_name(e, &branch_renames)
+        })?;
         problem.add_actions(&actions, self, symbol_gen, action_ctx)?;
 
         let assignment = problem
@@ -931,8 +949,10 @@ impl TypeInfo {
             .map_err(|e| e.to_type_error())?;
 
         let body: Vec<ResolvedFact> = assignment.annotate_facts(&mapped_query, self, query_ctx)?;
-        let actions: ResolvedActions =
-            assignment.annotate_actions(&mapped_action, self, action_ctx)?;
+        let actions: ResolvedActions = restore_branch_let_names(
+            assignment.annotate_actions(&mapped_action, self, action_ctx)?,
+            &branch_renames,
+        );
 
         // Function lookups in actions need the `Full` action context; the
         // `Write` context (`!read_contexts`) can't express them.
@@ -986,6 +1006,11 @@ impl TypeInfo {
                 }
                 GenericAction::Panic(..) => {}
                 GenericAction::Expr(_, expr) => self.check_lookup_expr(expr)?,
+                GenericAction::If(_, cond, then_actions, else_actions) => {
+                    self.check_lookup_expr(cond)?;
+                    self.check_no_function_lookups_in_actions(then_actions)?;
+                    self.check_no_function_lookups_in_actions(else_actions)?;
+                }
             }
         }
         Ok(())
@@ -1020,10 +1045,14 @@ impl TypeInfo {
     ) -> Result<ResolvedActions, TypeError> {
         let mut binding_set: IndexSet<String> =
             binding.keys().copied().map(str::to_string).collect();
+        let (renamed_actions, branch_renames) =
+            rename_branch_lets(actions, &binding_set, symbol_gen);
         // We lower to core actions with `union_to_set_optimization`
         // later in the pipeline. For typechecking we do not need it.
         let mut ctx = CoreActionContext::new(self, &mut binding_set, symbol_gen, false);
-        let (actions, mapped_action) = actions.to_core_actions(&mut ctx)?;
+        let (actions, mapped_action) = renamed_actions.to_core_actions(&mut ctx).map_err(|e| {
+            restore_type_error_var_name(e, &branch_renames)
+        })?;
         let mut problem = Problem::default();
 
         problem.add_actions(&actions, self, symbol_gen, context)?;
@@ -1037,7 +1066,10 @@ impl TypeInfo {
             .solve(|sort: &ArcSort| sort.name())
             .map_err(|e| e.to_type_error())?;
 
-        let annotated_actions = assignment.annotate_actions(&mapped_action, self, context)?;
+        let annotated_actions = restore_branch_let_names(
+            assignment.annotate_actions(&mapped_action, self, context)?,
+            &branch_renames,
+        );
         Ok(annotated_actions)
     }
 
@@ -1277,6 +1309,155 @@ pub enum TypeError {
         ctx: crate::Context,
         span: Span,
     },
+}
+
+/// Alpha-rename local `let` binders inside `If` branches prior to constraint solving
+/// so sibling branches may reuse the same local variable name even with different sorts.
+/// Variables already bound in enclosing scopes are left colliding so `to_core_actions`
+/// continues to reject redefinitions.
+fn rename_branch_lets(
+    actions: &Actions,
+    outer_scope: &IndexSet<String>,
+    symbol_gen: &mut SymbolGen,
+) -> (Actions, HashMap<String, String>) {
+    fn has_if(actions: &Actions) -> bool {
+        actions
+            .iter()
+            .any(|a| matches!(a, GenericAction::If(..)))
+    }
+    if !has_if(actions) {
+        return (actions.clone(), HashMap::default());
+    }
+    fn rename_expr(expr: &Expr, renames: &HashMap<String, String>) -> Expr {
+        expr.subst_leaf(&mut |span, var| {
+            let name = renames.get(var).cloned().unwrap_or_else(|| var.clone());
+            GenericExpr::Var(span.clone(), name)
+        })
+    }
+    fn rename_block(
+        actions: &Actions,
+        in_branch: bool,
+        scope: &mut IndexSet<String>,
+        renames: &mut HashMap<String, String>,
+        reverse: &mut HashMap<String, String>,
+        symbol_gen: &mut SymbolGen,
+    ) -> Actions {
+        let mut out = Vec::with_capacity(actions.len());
+        for action in actions.iter() {
+            match action {
+                GenericAction::Let(span, var, rhs) => {
+                    let rhs = rename_expr(rhs, renames);
+                    let out_var = if in_branch {
+                        if scope.contains(var) {
+                            renames.get(var).cloned().unwrap_or_else(|| var.clone())
+                        } else {
+                            let fresh = symbol_gen.fresh(var);
+                            reverse.insert(fresh.clone(), var.clone());
+                            renames.insert(var.clone(), fresh.clone());
+                            scope.insert(var.clone());
+                            fresh
+                        }
+                    } else {
+                        scope.insert(var.clone());
+                        var.clone()
+                    };
+                    out.push(GenericAction::Let(span.clone(), out_var, rhs));
+                }
+                GenericAction::Set(span, head, args, rhs) => {
+                    let args = args.iter().map(|a| rename_expr(a, renames)).collect();
+                    let rhs = rename_expr(rhs, renames);
+                    out.push(GenericAction::Set(span.clone(), head.clone(), args, rhs));
+                }
+                GenericAction::Change(span, change, head, args) => {
+                    let args = args.iter().map(|a| rename_expr(a, renames)).collect();
+                    out.push(GenericAction::Change(
+                        span.clone(),
+                        *change,
+                        head.clone(),
+                        args,
+                    ));
+                }
+                GenericAction::Union(span, l, r) => {
+                    out.push(GenericAction::Union(
+                        span.clone(),
+                        rename_expr(l, renames),
+                        rename_expr(r, renames),
+                    ));
+                }
+                GenericAction::Panic(span, msg) => {
+                    out.push(GenericAction::Panic(span.clone(), msg.clone()));
+                }
+                GenericAction::Expr(span, e) => {
+                    out.push(GenericAction::Expr(span.clone(), rename_expr(e, renames)));
+                }
+                GenericAction::If(span, cond, then_actions, else_actions) => {
+                    let cond = rename_expr(cond, renames);
+                    let mut then_scope = scope.clone();
+                    let mut then_renames = renames.clone();
+                    let then_out = rename_block(
+                        then_actions,
+                        true,
+                        &mut then_scope,
+                        &mut then_renames,
+                        reverse,
+                        symbol_gen,
+                    );
+                    let mut else_scope = scope.clone();
+                    let mut else_renames = renames.clone();
+                    let else_out = rename_block(
+                        else_actions,
+                        true,
+                        &mut else_scope,
+                        &mut else_renames,
+                        reverse,
+                        symbol_gen,
+                    );
+                    out.push(GenericAction::If(span.clone(), cond, then_out, else_out));
+                }
+            }
+        }
+        Actions::new(out)
+    }
+    let mut scope = outer_scope.clone();
+    let mut renames = HashMap::default();
+    let mut reverse = HashMap::default();
+    let renamed = rename_block(
+        actions,
+        false,
+        &mut scope,
+        &mut renames,
+        &mut reverse,
+        symbol_gen,
+    );
+    (renamed, reverse)
+}
+
+fn restore_type_error_var_name(
+    err: TypeError,
+    reverse: &HashMap<String, String>,
+) -> TypeError {
+    match err {
+        TypeError::AlreadyDefined(name, span) => TypeError::AlreadyDefined(
+            reverse.get(&name).cloned().unwrap_or(name),
+            span,
+        ),
+        other => other,
+    }
+}
+
+fn restore_branch_let_names(
+    actions: ResolvedActions,
+    reverse: &HashMap<String, String>,
+) -> ResolvedActions {
+    if reverse.is_empty() {
+        return actions;
+    }
+    actions.map_symbols(&mut |h| h, &mut |mut v| {
+        if let Some(orig) = reverse.get(&v.name) {
+            v.name = orig.clone();
+        }
+        v
+    })
 }
 
 #[cfg(test)]

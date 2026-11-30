@@ -10,8 +10,8 @@ use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::{
-    BaseValueId, CounterId, ExternalFunctionId, PoolSet,
-    action::{Instr, QueryEntry, WriteVal},
+    BaseValueId, CounterId, ExternalFunctionId, PoolSet, Value,
+    action::{BuiltinPrimOp, Instr, QueryEntry, WriteVal},
     common::HashMap,
     free_join::{
         ActionId, AtomId, Database, ProcessedConstraints, SubAtom, TableId, TableInfo, VarInfo,
@@ -807,6 +807,63 @@ impl RuleBuilder<'_, '_> {
         self.qb.mark_used(args2);
         self.qb.mark_defined(&res.into());
         Ok(res)
+    }
+
+    /// Execute a built-in scalar primitive op with exact fallback to `func` (and optional `on_fail`).
+    pub fn call_prim_op(
+        &mut self,
+        op: BuiltinPrimOp,
+        args: &[QueryEntry],
+        func: ExternalFunctionId,
+        on_fail: Option<ExternalFunctionId>,
+    ) -> Result<Variable, QueryError> {
+        assert_eq!(args.len(), op.arity());
+        let mut arr = [QueryEntry::Const(Value::stale()); 3];
+        for (slot, &arg) in arr.iter_mut().zip(args.iter()) {
+            *slot = arg;
+        }
+        let res = self.qb.new_var();
+        self.qb.instrs.push(Instr::PrimOp {
+            op,
+            args: arr,
+            arity: args.len() as u8,
+            dst: res,
+            func,
+            on_fail,
+        });
+        self.qb.mark_used(args);
+        self.qb.mark_defined(&res.into());
+        Ok(res)
+    }
+
+    /// Short-circuiting conditional branch: execute `then_fn` when `cond` is non-zero (`true`),
+    /// otherwise execute `else_fn`.
+    pub fn branch<S, E>(
+        &mut self,
+        cond: QueryEntry,
+        state: &mut S,
+        then_fn: impl FnOnce(&mut S, &mut Self) -> Result<(), E>,
+        else_fn: impl FnOnce(&mut S, &mut Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.qb.mark_used(&[cond]);
+        let saved = std::mem::take(&mut self.qb.instrs);
+        let then_res = then_fn(state, self);
+        let mut then_instrs = std::mem::take(&mut self.qb.instrs);
+        let else_res = if then_res.is_ok() {
+            else_fn(state, self)
+        } else {
+            Ok(())
+        };
+        let mut else_instrs = std::mem::take(&mut self.qb.instrs);
+        self.qb.instrs = saved;
+        then_res?;
+        else_res?;
+        self.qb.instrs.push(Instr::Branch {
+            cond,
+            then_instrs: std::mem::take(&mut *then_instrs),
+            else_instrs: std::mem::take(&mut *else_instrs),
+        });
+        Ok(())
     }
 
     /// Continue execution iff the two arguments are equal.

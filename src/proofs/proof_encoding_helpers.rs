@@ -495,6 +495,8 @@ pub enum ProofEncodingUnsupportedReason {
         "rule uses `:naive` with an eq-sort primitive in the body. Proof encoding can only look up proofs for primitive eq-sort fact results under seminaive-safe query evaluation."
     )]
     NaiveEqSortPrimitiveFact,
+    #[error("conditional `if` actions are not supported by proof encoding.")]
+    IfAction,
 }
 
 /// Checks whether a desugared program supports proof encoding.
@@ -588,10 +590,18 @@ pub(crate) fn command_supports_proof_encoding(
     // Egglog supports lookups in actions at the global level, but not in proofs mode
     // (global function calls are allowed - they get desugared to constructors)
     let mut has_function_lookup_in_action = false;
+    let mut has_if_action = false;
     command.clone().visit_actions(&mut |action| {
+        if matches!(action, ResolvedAction::If(..)) {
+            has_if_action = true;
+        }
         has_function_lookup_in_action |= action_has_function_lookup(&action, type_info);
         action
     });
+
+    if has_if_action {
+        return Err(ProofEncodingUnsupportedReason::IfAction);
+    }
 
     if has_function_lookup_in_action {
         return Err(ProofEncodingUnsupportedReason::FunctionLookupInAction);
