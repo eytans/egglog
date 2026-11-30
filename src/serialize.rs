@@ -149,8 +149,8 @@ impl EGraph {
                     return false;
                 }
                 let (out, inps) = row.vals.split_last().unwrap();
-                let class_id = self.value_to_class_id(&function.schema.output, *out);
-                if function.decl.let_binding {
+                let class_id = self.value_to_class_id(&function.func_type.output, *out);
+                if function.decl.internal_let {
                     let_bindings
                         .entry(class_id.clone())
                         .or_insert_with(Vec::new)
@@ -186,7 +186,7 @@ impl EGraph {
         let node_ids: NodeIDs = all_calls.iter().fold(
             HashMap::default(),
             |mut acc, (func, _input, _output, _subsumed, class_id, node_id)| {
-                if func.schema.output.is_eq_sort() {
+                if func.func_type.output.is_eq_sort() {
                     acc.entry(class_id.clone())
                         .or_default()
                         .push_back(node_id.clone());
@@ -202,12 +202,12 @@ impl EGraph {
         };
 
         for (func, input, output, subsumed, class_id, node_id) in all_calls {
-            self.serialize_value(&mut serializer, &func.schema.output, output, &class_id);
+            self.serialize_value(&mut serializer, &func.func_type.output, output, &class_id);
 
-            assert_eq!(input.len(), func.schema.input.len());
+            assert_eq!(input.len(), func.func_type.input.len());
             let children: Vec<_> = input
                 .iter()
-                .zip(&func.schema.input)
+                .zip(&func.func_type.input)
                 .map(|(&v, sort)| {
                     self.serialize_value(&mut serializer, sort, v, &self.value_to_class_id(sort, v))
                 })
@@ -242,18 +242,17 @@ impl EGraph {
         let value = self
             .backend
             .get_canon_repr(value, sort.column_ty(&self.backend));
-        assert!(
-            !sort.name().to_string().contains('-'),
-            "Tag cannot contain '-' when serializing"
-        );
         use numeric_id::NumericId;
+        // `value.rep()` is numeric and never contains '-', so the sort tag and the
+        // value are recovered by splitting on the *last* '-' (see `class_id_to_value`).
+        // This keeps class IDs unambiguous even when the sort name contains '-'.
         format!("{}-{}", sort.name(), value.rep()).into()
     }
 
     /// Gets the value for a serialized class ID.
     pub fn class_id_to_value(&self, eclass_id: &egraph_serialize::ClassId) -> Value {
         let s = eclass_id.to_string();
-        let (_tag, bits) = s.split_once('-').unwrap();
+        let (_tag, bits) = s.rsplit_once('-').unwrap();
         Value::new_const(bits.parse().unwrap())
     }
 
@@ -266,7 +265,7 @@ impl EGraph {
         match node {
             SerializedNode::Function { name, offset } => {
                 assert!(sort.is_none());
-                format!("function-{}-{}", offset, name).into()
+                format!("function-{offset}-{name}").into()
             }
             SerializedNode::Primitive(value) => {
                 format!("primitive-{}", self.value_to_class_id(sort.unwrap(), value)).into()
@@ -303,7 +302,7 @@ impl EGraph {
                 let node_id: egraph_serialize::NodeId = rest.into();
                 SerializedNode::Split(Box::new(self.from_node_id(&node_id)))
             }
-            _ => std::panic::panic_any(format!("Unknown node ID: {}-{}", tag, rest)),
+            _ => std::panic::panic_any(format!("Unknown node ID: {tag}-{rest}")),
         }
     }
 
@@ -366,7 +365,7 @@ impl EGraph {
                         ty: primitive_id,
                         val: value,
                     };
-                    format!("{:?}", formatted_val)
+                    format!("{formatted_val:?}")
                 };
                 serializer.result.nodes.insert(
                     node_id.clone(),
@@ -383,10 +382,10 @@ impl EGraph {
         };
         #[allow(clippy::disallowed_types)]
         let mut extra = std::collections::HashMap::default();
-        if let Some(let_bindings) = serializer.let_bindings.get(class_id) {
-            if !let_bindings.is_empty() {
-                extra.insert("let".to_string(), let_bindings.join(", "));
-            }
+        if let Some(let_bindings) = serializer.let_bindings.get(class_id)
+            && !let_bindings.is_empty()
+        {
+            extra.insert("let".to_string(), let_bindings.join(", "));
         }
         serializer.result.class_data.insert(
             class_id.clone(),

@@ -8,7 +8,7 @@ use std::{any::Any, sync::Arc};
 
 use crate::core_relations;
 pub use core_relations::{
-    BaseValues, Boxed, ContainerValue, ContainerValues, ExecutionState, Rebuilder,
+    BaseValues, Boxed, ContainerValue, ContainerValues, ExecutionState, ValueRebuilder,
 };
 pub use egglog_bridge::ColumnTy;
 
@@ -43,6 +43,8 @@ mod r#fn;
 pub use r#fn::*;
 mod multiset;
 pub use multiset::*;
+mod pair;
+pub use pair::*;
 
 /// A sort (type) in the e-graph that defines values in egglog. Sorts are user-extensible (e.g., [`prelude::BaseSort`]).
 pub trait Sort: Any + Send + Sync + Debug {
@@ -76,10 +78,19 @@ pub trait Sort: Any + Send + Sync + Debug {
         false
     }
 
-    // return true if it is a container sort that contains ids.
+    // return true if it is a container sort that contains ids or other container sorts that contain ids.
     // only eq_sort and eq_container_sort need to be canonicalized.
     fn is_eq_container_sort(&self) -> bool {
         false
+    }
+
+    /// For a container sort that supports proofs: its canonical constructor head
+    /// and the validator that canonicalizes the term form (e.g. `set-of` sorts
+    /// and dedups its elements). Proof checking looks this up by head to normalize
+    /// a container term. `None` (the default) means proofs are unsupported for
+    /// this container.
+    fn rebuild_container_normalizer(&self) -> Option<(String, PrimitiveValidator)> {
+        None
     }
 
     /// Return the serialized name of the sort
@@ -117,8 +128,8 @@ pub trait Sort: Any + Send + Sync + Debug {
         container_values: &ContainerValues,
         value: Value,
         termdag: &mut TermDag,
-        element_terms: Vec<Term>,
-    ) -> Term {
+        element_terms: Vec<TermId>,
+    ) -> TermId {
         let _container_values = container_values;
         let _value = value;
         let _termdag = termdag;
@@ -132,7 +143,7 @@ pub trait Sort: Any + Send + Sync + Debug {
         base_values: &BaseValues,
         value: Value,
         termdag: &mut TermDag,
-    ) -> Term {
+    ) -> TermId {
         let _base_values = base_values;
         let _value = value;
         let _termdag = termdag;
@@ -151,10 +162,11 @@ pub trait Presort {
         typeinfo: &mut TypeInfo,
         name: String,
         args: &[Expr],
+        span: Span,
     ) -> Result<ArcSort, TypeError>;
 }
 
-pub type MkSort = fn(&mut TypeInfo, String, &[Expr]) -> Result<ArcSort, TypeError>;
+pub type MkSort = fn(&mut TypeInfo, String, &[Expr], Span) -> Result<ArcSort, TypeError>;
 
 #[derive(Debug)]
 pub struct EqSort {

@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "3.0.0"
 edition = "2024"
 description = "egglog is a language that combines the benefits of equality saturation and datalog. It can be used for analysis, optimization, and synthesis of programs. It is the successor to the popular rust library egg."
 repository = "https://github.com/egraphs-good/egglog"
@@ -34,6 +34,7 @@ rustc-hash = "2.1"
 thiserror = "2.0"
 web-time = "1.1"
 dyn-clone = "1.0.17"
+enum-map = "2.7"
 rayon = "1.10.0"
 mimalloc = "0.1"
 quote = "1.0"
@@ -44,7 +45,6 @@ smallvec = "1.10"
 bumpalo = "3.12"
 anyhow = "1.0"
 crossbeam-queue = "0.3.11"
-petgraph = "0.8"
 crossbeam = "0.8.4"
 dashmap = "6.1.0"
 rand = "0.9"
@@ -64,21 +64,21 @@ chrono = { version = "0.4", default-features = false }
 # dev dependencies
 ######################
 glob = "0.3.1"
-divan = { package = "codspeed-divan-compat", version = "4.0.3" }
+divan = { package = "codspeed-divan-compat", version = "4.6.0" }
 libtest-mimic = "0.8"
 
 ######################
 # member crates
 ######################
-egglog-core-relations = { path = "core-relations", version = "1.0.0" }
-egglog-ast = { path = "egglog-ast", version = "1.0.0" }
-egglog-bridge = { path = "egglog-bridge", version = "1.0.0" }
-egglog-concurrency = { path = "concurrency", version = "1.0.0" }
-egglog-numeric-id = { path = "numeric-id", version = "1.0.0" }
-egglog-union-find = { path = "union-find", version = "1.0.0" }
-egglog-add-primitive = { path = "src/sort/add_primitive", version = "1.0.0" }
-egglog-reports = { path = "egglog-reports", version = "1.0.0" }
-egglog = { path = ".", default-features = false, version = "1.0.0" }
+egglog-core-relations = { path = "core-relations", version = "3.0.0" }
+egglog-ast = { path = "egglog-ast", version = "3.0.0" }
+egglog-bridge = { path = "egglog-bridge", version = "3.0.0" }
+egglog-concurrency = { path = "concurrency", version = "3.0.0" }
+egglog-numeric-id = { path = "numeric-id", version = "3.0.0" }
+egglog-union-find = { path = "union-find", version = "3.0.0" }
+egglog-add-primitive = { path = "src/sort/add_primitive", version = "3.0.0" }
+egglog-reports = { path = "egglog-reports", version = "3.0.0" }
+egglog = { path = ".", default-features = false, version = "3.0.0" }
 
 ######################
 # wasm
@@ -97,6 +97,10 @@ readme = { workspace = true }
 
 [[bench]]
 name = "ci_benchmarking"
+harness = false
+
+[[bench]]
+name = "rust_api_benchmarking"
 harness = false
 
 [[bench]]
@@ -134,14 +138,16 @@ env_logger = { workspace = true, optional = true }
 hashbrown = { workspace = true }
 im-rc = { workspace = true }
 indexmap = { workspace = true }
+itoa = "1.0"
 log = { workspace = true }
 num = { workspace = true }
 ordered-float = { workspace = true }
 rustc-hash = { workspace = true }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 web-time = { workspace = true }
 dyn-clone = { workspace = true }
-rayon = { workspace = true }
+enum-map = { workspace = true }
 mimalloc = { workspace = true, optional = true }
 csv = { workspace = true }
 egglog-core-relations = { workspace = true }
@@ -161,6 +167,11 @@ glob = { workspace = true }
 libtest-mimic = { workspace = true }
 testing_logger = "0.1"
 insta = "1.40"
+serial_test = "3"
+
+[profile.dev]
+# Keep file/line backtraces with smaller dev and test build artifacts.
+debug = "line-tables-only"
 
 [profile.release]
 incremental = true

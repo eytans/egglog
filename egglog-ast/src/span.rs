@@ -59,7 +59,7 @@ impl Span {
 
 impl Debug for Span {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self)
+        write!(f, "{self}")
     }
 }
 
@@ -77,24 +77,41 @@ impl Display for Span {
                 match (&span.file.name, start_line == end_line) {
                     (Some(filename), true) => write!(
                         f,
-                        "In {}:{}-{} of {filename}: {quote}",
-                        start_line, start_col, end_col
+                        "In {start_line}:{start_col}-{end_col} of {filename}: {quote}"
                     ),
                     (Some(filename), false) => write!(
                         f,
-                        "In {}:{}-{}:{} of {filename}: {quote}",
-                        start_line, start_col, end_line, end_col
+                        "In {start_line}:{start_col}-{end_line}:{end_col} of {filename}: {quote}"
                     ),
                     (None, false) => write!(
                         f,
-                        "In {}:{}-{}:{}: {quote}",
-                        start_line, start_col, end_line, end_col
+                        "In {start_line}:{start_col}-{end_line}:{end_col}: {quote}"
                     ),
                     (None, true) => {
-                        write!(f, "In {}:{}-{}: {quote}", start_line, start_col, end_col)
+                        write!(f, "In {start_line}:{start_col}-{end_col}: {quote}")
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn egglog_span_display_preserves_full_path() {
+        let path = "/tmp/egglog/full/path/example.egg".to_string();
+        let span = Span::Egglog(Arc::new(EgglogSpan {
+            file: Arc::new(SrcFile {
+                name: Some(path.clone()),
+                contents: "(bad)".to_string(),
+            }),
+            i: 0,
+            j: 5,
+        }));
+
+        assert_eq!(span.to_string(), format!("In 1:1-5 of {path}: (bad)"));
     }
 }

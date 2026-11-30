@@ -11,31 +11,26 @@ use std::{
 
 use crate::core_relations;
 use crate::core_relations::{
-    ContainerValue, ExternalFunctionId, Rebuilder, Value, make_external_func,
+    ContainerValue, ExternalFunctionId, Value, ValueRebuilder, make_external_func,
 };
 use crate::numeric_id::NumericId;
 use log::debug;
 use num_rational::Rational64;
+use once_cell::sync::Lazy;
 
 use crate::{
-    ColumnTy, DefaultVal, EGraph, FunctionConfig, FunctionId, MergeFn, ProofStore, QueryEntry,
-    add_expressions, define_rule,
+    ColumnTy, DefaultVal, EGraph, FunctionConfig, FunctionId, MergeFn, QueryEntry, add_expressions,
+    define_rule,
 };
 
-/// Run a simple associativity/commutativity test. In addition to testing that the rules properly
-/// reassociate a nested sum, this test checks a proof of an arbitrary term in the database if
-/// `tracing` is true.
+/// Run a simple associativity/commutativity test.
 ///
 /// The `can_subsume` argument is only used to enable subsumption on the underlying tables created
 /// during this test, and exercise the different column handling caused by enabling subsumption.
 /// Subsumption itself is not used.
-fn ac_test(tracing: bool, can_subsume: bool) {
+fn ac_test(can_subsume: bool) {
     const N: usize = 5;
-    let mut egraph = if tracing {
-        EGraph::with_tracing()
-    } else {
-        EGraph::default()
-    };
+    let mut egraph = EGraph::default();
     let int_base = egraph.base_values_mut().register_type::<i64>();
     let num_table = egraph.add_table(FunctionConfig {
         schema: vec![ColumnTy::Base(int_base), ColumnTy::Id],
@@ -63,14 +58,19 @@ fn ac_test(tracing: bool, can_subsume: bool) {
     };
 
     // Running these rules on an empty database should change nothing.
-    assert!(!egraph.run_rules(&[add_comm, add_assoc]).unwrap().changed());
+    assert!(
+        !egraph
+            .run_rules(&[add_comm, add_assoc], None)
+            .unwrap()
+            .changed()
+    );
 
     // Fill the database.
     let mut ids = Vec::new();
     //  Add 0 .. N to the database.
     for i in 0..N {
         let i = egraph.base_values_mut().get(i as i64);
-        ids.push(egraph.add_term(num_table, &[i], "base number"));
+        ids.push(egraph.add_term(num_table, &[i]));
     }
 
     // construct (0 + ... + N), left-associated, and (N + ... + 0),
@@ -79,62 +79,37 @@ fn ac_test(tracing: bool, can_subsume: bool) {
     let (left_root, right_root) = {
         let mut prev = ids[0];
         for num in &ids[1..] {
-            let id = egraph.add_term(add_table, &[*num, prev], "add_left");
+            let id = egraph.add_term(add_table, &[*num, prev]);
             prev = id;
         }
         let left_root = prev;
         let mut prev = *ids.last().unwrap();
         for num in ids[0..(N - 1)].iter() {
-            let id = egraph.add_term(add_table, &[prev, *num], "add_right");
+            let id = egraph.add_term(add_table, &[prev, *num]);
             prev = id;
         }
         let right_root = prev;
         (left_root, right_root)
     };
     // Saturate
-    while egraph.run_rules(&[add_comm, add_assoc]).unwrap().changed() {}
+    while egraph
+        .run_rules(&[add_comm, add_assoc], None)
+        .unwrap()
+        .changed()
+    {}
     let canon_left = egraph.get_canon_in_uf(left_root);
     let canon_right = egraph.get_canon_in_uf(right_root);
     assert_eq!(canon_left, canon_right, "failed to reassociate!");
-    if tracing {
-        let mut row = Vec::new();
-        egraph.for_each(add_table, |func_row| {
-            assert!(!func_row.subsumed);
-            row.clear();
-            row.extend_from_slice(func_row.vals);
-        });
-
-        let term_id = egraph.lookup_id(add_table, &row[0..row.len() - 1]).unwrap();
-        let mut proof_store = ProofStore::default();
-        let _term_explanation = egraph.explain_term(term_id, &mut proof_store).unwrap();
-        let _eq_explanation = egraph
-            .explain_terms_equal(left_root, right_root, &mut proof_store)
-            .unwrap();
-        // to print:
-        // proof_store
-        //     .print_eq_proof(_eq_explanation, &mut std::io::stderr())
-        //     .unwrap();
-    }
-}
-
-#[test]
-fn ac_tracing_subsume() {
-    ac_test(true, true);
-}
-
-#[test]
-fn ac_tracing() {
-    ac_test(true, false);
 }
 
 #[test]
 fn ac() {
-    ac_test(false, false);
+    ac_test(false);
 }
 
 #[test]
 fn ac_subsume() {
-    ac_test(false, true);
+    ac_test(true);
 }
 
 #[test]
@@ -170,7 +145,12 @@ fn ac_fail() {
     };
 
     // Running these rules on an empty database should change nothing.
-    assert!(!egraph.run_rules(&[add_comm, add_assoc]).unwrap().changed());
+    assert!(
+        !egraph
+            .run_rules(&[add_comm, add_assoc], None)
+            .unwrap()
+            .changed()
+    );
 
     // Fill the database.
     let mut ids = Vec::new();
@@ -208,7 +188,11 @@ fn ac_fail() {
         (left_root, right_root)
     };
     // Saturate
-    while egraph.run_rules(&[add_comm, add_assoc]).unwrap().changed() {}
+    while egraph
+        .run_rules(&[add_comm, add_assoc], None)
+        .unwrap()
+        .changed()
+    {}
     let canon_left = egraph.get_canon_in_uf(left_root);
     let canon_right = egraph.get_canon_in_uf(right_root);
     assert_ne!(canon_left, canon_right);
@@ -226,15 +210,6 @@ fn math_subsume() {
     let handles =
         Vec::from_iter((0..2).map(|_| thread::spawn(|| math_test(EGraph::default(), true))));
     handles.into_iter().for_each(|h| h.join().unwrap());
-}
-
-#[test]
-fn math_tracing() {
-    math_test(EGraph::with_tracing(), false)
-}
-#[test]
-fn math_tracing_subsume() {
-    math_test(EGraph::with_tracing(), true)
 }
 
 /// Run a more complex benchmark from the egg and egglog test suite. The core of this test is to
@@ -452,7 +427,7 @@ fn math_test(mut egraph: EGraph, can_subsume: bool) {
     }
 
     for _ in 0..N {
-        if !egraph.run_rules(&rules).unwrap().changed() {
+        if !egraph.run_rules(&rules, None).unwrap().changed() {
             break;
         }
     }
@@ -462,7 +437,7 @@ fn math_test(mut egraph: EGraph, can_subsume: bool) {
     // Print out some debugging info. This gets hidden by default for passing tests.
     debug!("diff_size={:?} vs. 338", egraph.table_size(diff));
     debug!("integral_size={:?} vs. 782 ", egraph.table_size(integral));
-    debug!("sub_size={:?} vs 438", egraph.table_size(sub));
+    debug!("sub_size={:?} vs 483", egraph.table_size(sub));
     debug!("div_size={:?} vs. 3", egraph.table_size(div));
     debug!("pow_size={:?} vs 2", egraph.table_size(pow));
     debug!("ln_size={:?} vs 1", egraph.table_size(ln));
@@ -474,42 +449,25 @@ fn math_test(mut egraph: EGraph, can_subsume: bool) {
     debug!("add_size={:?} vs 2977", egraph.table_size(add));
     debug!("mul_size={:?} vs 3516", egraph.table_size(mul));
 
-    if !egraph.tracing {
-        // NB: we still don't understand why these counts don't match when
-        // proofs are enabled. We need better debugging to make this viable
-        // though.
-        assert_eq!(338, egraph.table_size(diff));
-        assert_eq!(782, egraph.table_size(integral));
-        assert_eq!(483, egraph.table_size(sub));
-        assert_eq!(3, egraph.table_size(div));
-        assert_eq!(2, egraph.table_size(pow));
-        assert_eq!(1, egraph.table_size(ln));
-        assert_eq!(1, egraph.table_size(sqrt));
-        assert_eq!(1, egraph.table_size(sin));
-        assert_eq!(1, egraph.table_size(cos));
-        assert_eq!(5, egraph.table_size(rat));
-        assert_eq!(3, egraph.table_size(var));
-        assert_eq!(2977, egraph.table_size(add));
-        assert_eq!(3516, egraph.table_size(mul));
-    }
-
-    if egraph.tracing {
-        let mut row = Vec::new();
-        egraph.for_each(mul, |func_row| {
-            assert!(!func_row.subsumed);
-            row.clear();
-            row.extend_from_slice(func_row.vals);
-        });
-        let term_id = egraph.lookup_id(mul, &row[0..row.len() - 1]).unwrap();
-        let mut proof_store = ProofStore::default();
-        let _explain = egraph.explain_term(term_id, &mut proof_store).unwrap();
-    }
+    assert_eq!(338, egraph.table_size(diff));
+    assert_eq!(782, egraph.table_size(integral));
+    assert_eq!(483, egraph.table_size(sub));
+    assert_eq!(3, egraph.table_size(div));
+    assert_eq!(2, egraph.table_size(pow));
+    assert_eq!(1, egraph.table_size(ln));
+    assert_eq!(1, egraph.table_size(sqrt));
+    assert_eq!(1, egraph.table_size(sin));
+    assert_eq!(1, egraph.table_size(cos));
+    assert_eq!(5, egraph.table_size(rat));
+    assert_eq!(3, egraph.table_size(var));
+    assert_eq!(2977, egraph.table_size(add));
+    assert_eq!(3516, egraph.table_size(mul));
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 struct VecContainer(Vec<Value>);
 impl ContainerValue for VecContainer {
-    fn rebuild_contents(&mut self, rebuilder: &dyn Rebuilder) -> bool {
+    fn rebuild_contents(&mut self, rebuilder: &dyn ValueRebuilder) -> bool {
         rebuilder.rebuild_slice(&mut self.0)
     }
     fn iter(&self) -> impl Iterator<Item = Value> + '_ {
@@ -723,7 +681,9 @@ fn container_test() {
                 || "".to_string(),
             )
             .into();
-        let boxed: QueryEntry = rb.lookup(num_table, &[evaled.clone()], String::new).into();
+        let boxed: QueryEntry = rb
+            .lookup(num_table, std::slice::from_ref(&evaled), String::new)
+            .into();
         rb.union(add_id.clone(), boxed.clone());
         rb.build()
     };
@@ -733,20 +693,20 @@ fn container_test() {
         vec![vec![], vec![egraph.get_canon_in_uf(ids[1])]],
     );
 
-    assert!(egraph.run_rules(&[vec_expand]).unwrap().changed());
+    assert!(egraph.run_rules(&[vec_expand], None).unwrap().changed());
     assert_eq!(dump_vecs(&egraph).len(), 4);
     // We have 2 new vectors with a last element. Each of those should spawn two more, adding 4.
-    assert!(egraph.run_rules(&[vec_expand]).unwrap().changed());
+    assert!(egraph.run_rules(&[vec_expand], None).unwrap().changed());
     assert_eq!(dump_vecs(&egraph).len(), 8);
     // We have 4 new vectors with a last element. Each of those should spawn two more, adding 8.
-    assert!(egraph.run_rules(&[vec_expand]).unwrap().changed());
+    assert!(egraph.run_rules(&[vec_expand], None).unwrap().changed());
     assert_eq!(dump_vecs(&egraph).len(), 16);
 
     // Now we want to saturate `eval_add`. This should collapse a bunch of new vectors.
 
     let mut saturated = false;
     for _ in 0..20 {
-        saturated = !egraph.run_rules(&[eval_add]).unwrap().changed();
+        saturated = !egraph.run_rules(&[eval_add], None).unwrap().changed();
         if saturated {
             break;
         }
@@ -771,6 +731,191 @@ fn basic_container() {
     // Run the test 8 times to get a decent sample of incremental/nonincremental, parallel/serial.
     for _ in 0..8 {
         container_test()
+    }
+}
+
+fn run_query_prim_container_match_case(seminaive: bool, seed_canonical: bool) -> bool {
+    let mut egraph = EGraph::default();
+    let k_table = egraph.add_table(FunctionConfig {
+        schema: vec![ColumnTy::Id, ColumnTy::Id],
+        default: DefaultVal::FreshId,
+        merge: MergeFn::UnionId,
+        name: "k".into(),
+        can_subsume: false,
+    });
+    let w_table = egraph.add_table(FunctionConfig {
+        schema: vec![ColumnTy::Id, ColumnTy::Id],
+        default: DefaultVal::FreshId,
+        merge: MergeFn::UnionId,
+        name: "w".into(),
+        can_subsume: false,
+    });
+    let l_table = egraph.add_table(FunctionConfig {
+        schema: vec![ColumnTy::Id, ColumnTy::Id],
+        default: DefaultVal::FreshId,
+        merge: MergeFn::UnionId,
+        name: "l".into(),
+        can_subsume: false,
+    });
+
+    let b = egraph.fresh_id();
+    let k_b = egraph.add_term(k_table, &[b]);
+    if seed_canonical {
+        let _ = egraph.get_container_value(VecContainer(vec![k_b]));
+    }
+    let w_k_b = egraph.add_term(w_table, &[k_b]);
+    let vec = egraph.get_container_value(VecContainer(vec![w_k_b]));
+    let l_id = egraph.add_term(l_table, &[vec]);
+
+    let raw_k_table = egraph.funcs[k_table].table;
+    let match_singleton_k =
+        egraph.register_external_func(Box::new(make_external_func(move |state, vals| {
+            let [vec_id] = vals else {
+                panic!("match_singleton_k expected 1 arg, got {vals:?}");
+            };
+            let vec = state.container_values().get_val::<VecContainer>(*vec_id)?;
+            let [entry] = vec.0.as_slice() else {
+                return None;
+            };
+            let table = state.get_table(raw_k_table);
+            let rows = table.scan(table.all().as_ref());
+            for (_, row) in rows.non_stale() {
+                if row[1] == *entry {
+                    return Some(row[0]);
+                }
+            }
+            None
+        })));
+
+    let w_rewrite = {
+        let mut rb = egraph.new_rule("w_rewrite", seminaive);
+        let x: QueryEntry = rb.new_var(ColumnTy::Id).into();
+        let w_id: QueryEntry = rb.new_var(ColumnTy::Id).into();
+        rb.query_table(w_table, &[x.clone(), w_id.clone()], Some(false))
+            .unwrap();
+        rb.union(w_id, x);
+        rb.build()
+    };
+
+    let l_rewrite = {
+        let mut rb = egraph.new_rule("l_rewrite", seminaive);
+        let vec: QueryEntry = rb.new_var(ColumnTy::Id).into();
+        let l_id_entry: QueryEntry = rb.new_var(ColumnTy::Id).into();
+        let x: QueryEntry = rb.new_var(ColumnTy::Id).into();
+        rb.query_table(l_table, &[vec.clone(), l_id_entry.clone()], Some(false))
+            .unwrap();
+        rb.query_prim(match_singleton_k, &[vec, x.clone()], ColumnTy::Id)
+            .unwrap();
+        rb.union(l_id_entry, x);
+        rb.build()
+    };
+
+    let mut saturated = false;
+    for _ in 0..8 {
+        saturated = !egraph
+            .run_rules(&[w_rewrite, l_rewrite], None)
+            .unwrap()
+            .changed();
+        if saturated {
+            break;
+        }
+    }
+    assert!(saturated, "failed to saturate after 8 iterations");
+    egraph.get_canon_in_uf(l_id) == egraph.get_canon_in_uf(b)
+}
+
+#[test]
+fn seminaive_query_prim_rechecks_after_rebuild() {
+    assert!(run_query_prim_container_match_case(true, false));
+    assert!(run_query_prim_container_match_case(false, false));
+}
+
+#[test]
+fn seminaive_query_prim_rechecks_after_preseeded_container_rebuild() {
+    assert!(run_query_prim_container_match_case(true, true));
+}
+
+#[test]
+fn snapshot_query_keeps_rows_rules_and_run_history_independent() {
+    for cache_before_clone in [false, true] {
+        let mut egraph = EGraph::default();
+        let int_base = egraph.base_values_mut().register_type::<i64>();
+        let [zero, one, two, three, four, five] =
+            [0i64, 1, 2, 3, 4, 5].map(|value| egraph.base_values_mut().get(value));
+        let [input, output] = ["input", "output"].map(|name| {
+            egraph.add_table(FunctionConfig {
+                schema: vec![ColumnTy::Base(int_base); 2],
+                default: DefaultVal::Fail,
+                merge: MergeFn::AssertEq,
+                name: name.into(),
+                can_subsume: false,
+            })
+        });
+        let copy_input = {
+            let mut rb = egraph.new_rule("copy input", true);
+            let value: QueryEntry = rb.new_var(ColumnTy::Base(int_base)).into();
+            let row = [value.clone(), value];
+            rb.query_table(input, &row, Some(false)).unwrap();
+            rb.set(output, &row);
+            rb.build()
+        };
+        let seed_output = {
+            let value = egraph.base_value_constant(3i64);
+            let mut rb = egraph.new_rule("seed output", true);
+            rb.set(output, &[value.clone(), value]);
+            rb.build()
+        };
+        let rules = [copy_input, seed_output];
+        egraph.add_values([(input, vec![zero, zero])]);
+        if cache_before_clone {
+            assert!(egraph.run_rules(&rules, None).unwrap().changed());
+        }
+        let mut snapshot = egraph.clone();
+
+        // Both branches receive new rows before either advances its rule timestamps.
+        egraph.add_values([(input, vec![one, one])]);
+        snapshot.add_values([(input, vec![two, two])]);
+        assert!(snapshot.run_rules(&rules, None).unwrap().changed());
+        assert_eq!(egraph.lookup_id(input, &[two]), None);
+        assert_eq!(snapshot.lookup_id(input, &[one]), None);
+        assert_eq!(egraph.lookup_id(output, &[two]), None);
+        assert_eq!(
+            egraph.lookup_id(output, &[zero]),
+            cache_before_clone.then_some(zero)
+        );
+
+        // Running the snapshot must not suppress the original's first matches, including
+        // its RHS-only rule, or the new matches after an already-cached plan was cloned.
+        assert!(egraph.run_rules(&rules, None).unwrap().changed());
+        for value in [zero, one, three] {
+            assert_eq!(egraph.lookup_id(output, &[value]), Some(value));
+        }
+        for value in [zero, two, three] {
+            assert_eq!(snapshot.lookup_id(output, &[value]), Some(value));
+        }
+        assert_eq!(egraph.lookup_id(output, &[two]), None);
+        assert_eq!(snapshot.lookup_id(output, &[one]), None);
+
+        // Replacing a rule in the snapshot must leave the original rule executable.
+        snapshot.free_rule(copy_input);
+        let snapshot_only = {
+            let value = snapshot.base_value_constant(4i64);
+            let mut rb = snapshot.new_rule("snapshot only", true);
+            rb.set(output, &[value.clone(), value]);
+            rb.build()
+        };
+        assert!(
+            snapshot
+                .run_rules(&[snapshot_only], None)
+                .unwrap()
+                .changed()
+        );
+        assert_eq!(snapshot.lookup_id(output, &[four]), Some(four));
+        assert_eq!(egraph.lookup_id(output, &[four]), None);
+        egraph.add_values([(input, vec![five, five])]);
+        assert!(egraph.run_rules(&[copy_input], None).unwrap().changed());
+        assert_eq!(egraph.lookup_id(output, &[five]), Some(five));
+        assert_eq!(snapshot.lookup_id(output, &[five]), None);
     }
 }
 
@@ -799,7 +944,7 @@ fn rhs_only_rule() {
     let mut contents = Vec::new();
 
     assert!(contents.is_empty());
-    assert!(egraph.run_rules(&[add_data]).unwrap().changed());
+    assert!(egraph.run_rules(&[add_data], None).unwrap().changed());
     egraph.for_each(num_table, |func_row| {
         assert!(!func_row.subsumed);
         contents.push(func_row.vals.to_vec());
@@ -828,9 +973,19 @@ fn rhs_only_rule_only_runs_once() {
         rb.build()
     };
 
-    assert!(!egraph.run_rules(&[inc_counter_rule]).unwrap().changed());
+    assert!(
+        !egraph
+            .run_rules(&[inc_counter_rule], None)
+            .unwrap()
+            .changed()
+    );
     assert_eq!(counter.load(Ordering::SeqCst), 1);
-    assert!(!egraph.run_rules(&[inc_counter_rule]).unwrap().changed());
+    assert!(
+        !egraph
+            .run_rules(&[inc_counter_rule], None)
+            .unwrap()
+            .changed()
+    );
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
@@ -899,7 +1054,7 @@ fn mergefn_arithmetic() {
     };
 
     // Run the first rule and check state
-    assert!(egraph.run_rules(&[rule1]).unwrap().changed());
+    assert!(egraph.run_rules(&[rule1], None).unwrap().changed());
     let mut contents = Vec::new();
     egraph.for_each(f_table, |func_row| {
         assert!(!func_row.subsumed);
@@ -922,7 +1077,7 @@ fn mergefn_arithmetic() {
     // Run the second rule and check state
     // Expected: (f 1 1) because 1 + (0 * 5) = 1
     // Expected: (f 2 7) because 1 + (1 * 6) = 7
-    assert!(egraph.run_rules(&[rule2]).unwrap().changed());
+    assert!(egraph.run_rules(&[rule2], None).unwrap().changed());
     contents.clear();
     egraph.for_each(f_table, |func_row| {
         assert!(!func_row.subsumed);
@@ -945,7 +1100,7 @@ fn mergefn_arithmetic() {
     // Run the third rule and check state
     // Expected: (f 1 4) because 1 + (1 * 3) = 4
     // Expected: (f 2 29) because 1 + (7 * 4) = 29
-    assert!(egraph.run_rules(&[rule3]).unwrap().changed());
+    assert!(egraph.run_rules(&[rule3], None).unwrap().changed());
     contents.clear();
     egraph.for_each(f_table, |func_row| {
         assert!(!func_row.subsumed);
@@ -1027,7 +1182,7 @@ fn mergefn_nested_function() {
     };
 
     // First run of the rule
-    assert!(egraph.run_rules(&[write_rule]).unwrap().changed());
+    assert!(egraph.run_rules(&[write_rule], None).unwrap().changed());
     let f_entries_1 = get_f_entries(&egraph);
     let g_entries_1 = get_g_entries(&egraph);
     assert_eq!(f_entries_1.len(), 2);
@@ -1052,7 +1207,7 @@ fn mergefn_nested_function() {
     };
 
     // Second run of the rule - should trigger merging with previous values
-    assert!(egraph.run_rules(&[set_rule]).unwrap().changed());
+    assert!(egraph.run_rules(&[set_rule], None).unwrap().changed());
     let f_entries_2 = get_f_entries(&egraph);
     let g_entries_2 = get_g_entries(&egraph);
     assert_eq!(f_entries_2.len(), 2);
@@ -1101,11 +1256,14 @@ fn constrain_prims_simple() {
         can_subsume: false,
     });
 
+    let query_prim_invocations = Arc::new(AtomicUsize::new(0));
+    let query_prim_invocations_clone = query_prim_invocations.clone();
     let is_even = egraph.register_external_func(Box::new(core_relations::make_external_func(
-        |state, vals| -> Option<Value> {
+        move |state, vals| -> Option<Value> {
             let [a] = vals else {
                 return None;
             };
+            query_prim_invocations_clone.fetch_add(1, Ordering::Relaxed);
             let a_val = state.base_values().unwrap::<i64>(*a);
             let result: bool = a_val % 2 == 0;
             Some(state.base_values().get(result))
@@ -1154,10 +1312,17 @@ fn constrain_prims_simple() {
 
     assert!(get_entries(&egraph, f_table).is_empty());
     assert!(get_entries(&egraph, g_table).is_empty());
-    egraph.run_rules(&[write_f]).unwrap();
+    egraph.run_rules(&[write_f], None).unwrap();
     let f = get_entries(&egraph, f_table);
     assert_eq!(f.len(), 3);
-    egraph.run_rules(&[copy_to_g]).unwrap();
+    egraph.run_rules(&[copy_to_g], None).unwrap();
+    let invocations_after_first = query_prim_invocations.load(Ordering::Relaxed);
+    assert!(invocations_after_first > 0);
+    assert!(!egraph.run_rules(&[copy_to_g], None).unwrap().changed());
+    assert_eq!(
+        query_prim_invocations.load(Ordering::Relaxed),
+        invocations_after_first
+    );
     let g = get_entries(&egraph, g_table);
     assert_eq!(g.len(), 1);
     assert_eq!(g[0], f[1])
@@ -1251,10 +1416,10 @@ fn constrain_prims_abstract() {
 
     assert!(get_entries(&egraph, f_table).is_empty());
     assert!(get_entries(&egraph, g_table).is_empty());
-    egraph.run_rules(&[write_f]).unwrap();
+    egraph.run_rules(&[write_f], None).unwrap();
     let f = get_entries(&egraph, f_table);
     assert_eq!(f.len(), 3);
-    egraph.run_rules(&[copy_to_g]).unwrap();
+    egraph.run_rules(&[copy_to_g], None).unwrap();
     let g = get_entries(&egraph, g_table);
     assert_eq!(g.len(), 2);
     assert_eq!(g, f[0..2])
@@ -1325,18 +1490,18 @@ fn basic_subsumption() {
 
     assert!(get_entries(&egraph, f_table).0.is_empty());
     assert!(get_entries(&egraph, g_table).0.is_empty());
-    egraph.run_rules(&[write_f]).unwrap();
+    egraph.run_rules(&[write_f], None).unwrap();
     let f = get_entries(&egraph, f_table);
     assert_eq!((f.0.len(), f.1), (2, 0));
     assert_eq!(f.0.iter().map(|(x, _)| *x).collect::<Vec<_>>(), vec![1, 2]);
-    egraph.run_rules(&[subsume_f]).unwrap();
+    egraph.run_rules(&[subsume_f], None).unwrap();
     let f = get_entries(&egraph, f_table);
     assert_eq!((f.0.len(), f.1), (3, 2));
     assert_eq!(
         f.0.iter().map(|(x, _)| *x).collect::<Vec<_>>(),
         vec![1, 2, 3]
     );
-    egraph.run_rules(&[copy_to_g]).unwrap();
+    egraph.run_rules(&[copy_to_g], None).unwrap();
     let g = get_entries(&egraph, g_table);
     assert_eq!((g.0.len(), g.1), (1, 0));
     assert_eq!(g.0[0], f.0[0])
@@ -1367,21 +1532,21 @@ fn lookup_failure_panics() {
         rb.set(f, &[value_2.clone(), value_2.clone()]);
         rb.build()
     };
-    egraph.run_rules(&[write_f]).unwrap();
+    egraph.run_rules(&[write_f], None).unwrap();
 
     let lookup_success = {
         let mut rb = egraph.new_rule("lookup_success", true);
         rb.lookup(f, slice::from_ref(&value_1), String::new);
         rb.build()
     };
-    egraph.run_rules(&[lookup_success]).unwrap();
+    egraph.run_rules(&[lookup_success], None).unwrap();
 
     let lookup_failure = {
         let mut rb = egraph.new_rule("lookup_fail", true);
         rb.lookup(f, slice::from_ref(&value_3), String::new);
         rb.build()
     };
-    egraph.run_rules(&[lookup_failure]).err().unwrap();
+    egraph.run_rules(&[lookup_failure], None).err().unwrap();
 }
 
 #[test]
@@ -1424,55 +1589,87 @@ fn primitive_failure_panics() {
         rb.build()
     };
 
-    egraph.run_rules(&[assert_odd_rule]).err().unwrap();
+    egraph.run_rules(&[assert_odd_rule], None).err().unwrap();
 }
 
 #[test]
-fn test_simple_rule_proof_format() {
-    use crate::proof_format::*;
-    // Setup EGraph with tracing
-    let mut egraph = EGraph::with_tracing();
-    // Register primitive booleans
-    let bool_ty = egraph.base_values_mut().register_type::<bool>();
-    let true_val = egraph.base_values_mut().get(true);
-    let false_val = egraph.base_values_mut().get(false);
-    // Add table wrapper for booleans
-    let bool_table = egraph.add_table(FunctionConfig {
-        schema: vec![ColumnTy::Base(bool_ty), ColumnTy::Id],
-        default: DefaultVal::FreshId,
-        merge: MergeFn::UnionId,
-        name: "bool".into(),
-        can_subsume: false,
-    });
-    // Add table for not function
-    let not_table = egraph.add_table(FunctionConfig {
+fn action_panic_rebuilds_before_returning() {
+    let mut egraph = EGraph::default();
+    let facts = egraph.add_table(FunctionConfig {
         schema: vec![ColumnTy::Id, ColumnTy::Id],
         default: DefaultVal::FreshId,
         merge: MergeFn::UnionId,
-        name: "not".into(),
+        name: "facts".into(),
         can_subsume: false,
     });
-    // Add true/false wrapped terms
-    let true_id = egraph.add_term(bool_table, &[true_val], "true");
-    let false_id = egraph.add_term(bool_table, &[false_val], "false");
-    // Add not(true) and not(false)
-    let not_true_id = egraph.add_term(not_table, &[true_id], "not_true");
-    let truec = egraph.base_value_constant(true);
-    let falsec = egraph.base_value_constant(false);
-    // Add rules: not-true: (rewrite (not (bool true)) (bool false))
-    let not_true_rule = define_rule! {
-        [egraph] ((-> (not_table (bool_table {truec.clone()})) id)) => ((set (bool_table {falsec.clone()}) id))
+    let a = egraph.fresh_id();
+    let b = egraph.fresh_id();
+    egraph.add_values([(facts, vec![a, a]), (facts, vec![b, b])]);
+    assert_eq!(egraph.table_size(facts), 2);
+
+    let id = |val| QueryEntry::Const {
+        val,
+        ty: ColumnTy::Id,
     };
-    let not_false_rule = define_rule! {
-        [egraph] ((-> (not_table (bool_table {falsec})) id)) => ((set (bool_table {truec}) id))
+    let union_then_panic = {
+        let mut rb = egraph.new_rule("union_then_panic", true);
+        rb.union(id(a), id(b));
+        rb.panic("boom".to_string());
+        rb.build()
     };
-    // Run rules
-    egraph.run_rules(&[not_true_rule, not_false_rule]).unwrap();
-    // Get proof for not_true = false
-    let mut proof_store = ProofStore::default();
-    egraph
-        .explain_terms_equal(not_true_id, false_id, &mut proof_store)
-        .unwrap();
+
+    let error = egraph.run_rules(&[union_then_panic], None).unwrap_err();
+    assert_eq!(error.to_string(), "Panic: boom");
+    assert_eq!(
+        egraph.get_canon_repr(a, ColumnTy::Id),
+        egraph.get_canon_repr(b, ColumnTy::Id)
+    );
+    assert_eq!(
+        egraph.table_size(facts),
+        1,
+        "effects before the panic should be canonicalized before Err"
+    );
+
+    let c = egraph.fresh_id();
+    let continue_after_error = {
+        let mut rb = egraph.new_rule("continue_after_error", true);
+        rb.union(id(a), id(c));
+        rb.build()
+    };
+    egraph.run_rules(&[continue_after_error], None).unwrap();
+    assert_eq!(
+        egraph.get_canon_repr(a, ColumnTy::Id),
+        egraph.get_canon_repr(c, ColumnTy::Id),
+        "the egraph should remain usable after the action error"
+    );
+}
+
+#[test]
+fn panic_functions_trigger_early_stop() {
+    let db = core_relations::Database::default();
+
+    let channel: crate::SideChannel<String> = Default::default();
+    let panic_fn = super::Panic("panic".to_string(), channel.clone());
+    let stopped = db.with_execution_state(None, |state| {
+        assert!(!state.should_stop());
+        let res = core_relations::ExternalFunction::invoke(&panic_fn, state, &[]);
+        assert!(res.is_none());
+        state.should_stop()
+    });
+    assert!(stopped);
+    assert_eq!(channel.lock().unwrap().as_deref(), Some("panic"));
+
+    let channel: crate::SideChannel<String> = Default::default();
+    let lazy = Lazy::new(|| "lazy panic".to_string());
+    let panic_fn = super::LazyPanic(Arc::new(lazy), channel.clone());
+    let stopped = db.with_execution_state(None, |state| {
+        assert!(!state.should_stop());
+        let res = core_relations::ExternalFunction::invoke(&panic_fn, state, &[]);
+        assert!(res.is_none());
+        state.should_stop()
+    });
+    assert!(stopped);
+    assert_eq!(channel.lock().unwrap().as_deref(), Some("lazy panic"));
 }
 
 const _: () = {

@@ -18,10 +18,10 @@ use fixedbitset::FixedBitSet;
 use hashbrown::HashTable;
 
 use crate::{
-    ColumnId, RowId,
+    RowId,
     action::{Instr, PredictedVals},
     common::{HashMap, HashSet, IndexMap, IndexSet, ShardId, Value},
-    hash_index::{BufferedSubset, ColumnIndex, TableEntry},
+    hash_index::{BufferedSubset, TableEntry},
     offsets::SortedOffsetVector,
     table::TableEntry as SwTableEntry,
     table_spec::Constraint,
@@ -427,6 +427,7 @@ pool_set! {
         // TODO: work on scaffolding/DI/etc. so that we can share allocations
         // between vec_vals and shared_vals.
         rows: Vec<RowId> [ 1 << 25 ],
+        index_pairs: Vec<(Value, RowId)> [ 1 << 25 ],
         offset_vec: SortedOffsetVector [ 1 << 20 ],
         column_index: IndexMap<Value, BufferedSubset> [ 1 << 20 ],
         constraints: Vec<Constraint> [ 1 << 20 ],
@@ -437,7 +438,6 @@ pool_set! {
         predicted_vals: PredictedVals [ 1 << 20 ],
         shard_hist: DenseIdMap<ShardId, usize> [ 1 << 20 ],
         instr_indexes: Vec<u32> [ 1 << 20 ],
-        cached_subsets: IdVec<ColumnId, std::sync::OnceLock<std::sync::Arc<ColumnIndex>>> [ 4 << 20 ],
         intersected_on: DenseIdMap<AtomId, i64> [ 1 << 20 ],
     }
 }

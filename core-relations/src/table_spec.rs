@@ -20,13 +20,12 @@ use crate::{
         mask::{Mask, MaskIter, ValueSource},
     },
     common::Value,
-    hash_index::{ColumnIndex, IndexBase, TupleIndex},
     offsets::{RowId, Subset, SubsetRef},
     pool::{PoolSet, Pooled, with_pool_set},
-    row_buffer::{RowBuffer, TaggedRowBuffer},
+    row_buffer::{RowBuffer, RowSink, TaggedRowBuffer},
 };
 
-define_id!(pub ColumnId, u32, "a particular column in a table");
+define_id!(pub ColumnId, u32, "a particular column in a table", pretty "Col");
 define_id!(
     pub Generation,
     u64,
@@ -65,12 +64,6 @@ pub struct TableSpec {
     /// These columns should (e.g.) never have indexes built for them, as they
     /// will go out of date too quickly.
     pub uncacheable_columns: DenseIdMap<ColumnId, bool>,
-
-    /// Whether or not deletions are supported for this table.
-    ///
-    /// Tables where this value is false are allowed to panic on calls to
-    /// `stage_remove`.
-    pub allows_delete: bool,
 }
 
 impl TableSpec {
@@ -80,17 +73,15 @@ impl TableSpec {
     }
 }
 
-/// A summary of the kinds of changes that a table underwent after a merge operation.
+/// Whether a table gained rows after a merge operation.
 #[derive(Eq, PartialEq, Copy, Clone)]
 pub struct TableChange {
     /// Whether or not rows were added to the table.
     pub added: bool,
-    /// Whether or not rows were removed from the table.
-    pub removed: bool,
 }
 
 /// A constraint on the values within a row.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Constraint {
     Eq { l_col: ColumnId, r_col: ColumnId },
     EqConst { col: ColumnId, val: Value },
@@ -100,7 +91,32 @@ pub enum Constraint {
     GeConst { col: ColumnId, val: Value },
 }
 
+/// Remap individual values (e.g. to their union-find leaders) — the value-level
+/// half of rebuilding, enough to rebuild a single container's contents (see
+/// [`crate::ContainerValue::rebuild_contents`]).
+pub trait ValueRebuilder: Send + Sync {
+    /// Rebuild a single value.
+    fn rebuild_val(&self, val: Value) -> Value;
+    /// Rebuild a slice of values in place, returning true if any values were changed.
+    ///
+    /// Defaults to mapping each value through [`ValueRebuilder::rebuild_val`];
+    /// implementors may override for efficiency.
+    fn rebuild_slice(&self, vals: &mut [Value]) -> bool {
+        let mut changed = false;
+        for val in vals.iter_mut() {
+            let new = self.rebuild_val(*val);
+            if new != *val {
+                *val = new;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 /// Custom functions used for tables that encode a bulk value-level rebuild of other tables.
+///
+/// Extends [`ValueRebuilder`] with table-level (bulk) operations.
 ///
 /// The initial use-case for this trait is to support optimized implementations of rebuilding,
 /// where `Rebuilder` is implemented as a Union-find.
@@ -108,11 +124,10 @@ pub enum Constraint {
 /// Value-level rebuilds are difficult to implement efficiently using rules as they require
 /// searching for changes to any column for a table: while it is possible to do, implementing this
 /// custom is more efficient in the case of rebuilding.
-pub trait Rebuilder: Send + Sync {
+pub trait Rebuilder: ValueRebuilder {
     /// The column that contains values that should be rebuilt. If this is set, callers can use
     /// this functionality to perform rebuilds incrementally.
     fn hint_col(&self) -> Option<ColumnId>;
-    fn rebuild_val(&self, val: Value) -> Value;
     /// Rebuild a contiguous slice of rows in the table.
     fn rebuild_buf(
         &self,
@@ -130,8 +145,6 @@ pub trait Rebuilder: Send + Sync {
         out: &mut TaggedRowBuffer,
         exec_state: &mut ExecutionState,
     );
-    /// Rebuild a slice of values in place, returning true if any values were changed.
-    fn rebuild_slice(&self, vals: &mut [Value]) -> bool;
 }
 
 /// A row in a table.
@@ -169,6 +182,22 @@ pub trait Table: Any + Send + Sync {
         _exec_state: &mut ExecutionState,
     ) -> bool {
         // Default implementation does nothing.
+        false
+    }
+
+    /// Refresh rows whose rebuildable columns mention one of `dirty_ids` by re-inserting the same
+    /// logical row with a fresh timestamp.
+    ///
+    /// This is the narrow escape hatch used when some external rebuild step
+    /// changes the semantics of an id in place, so seminaive needs a new
+    /// parent-row delta even though the row's key columns do not otherwise
+    /// change.
+    ///
+    /// One source of such ids is [`crate::ContainerRebuildSummary::dirty_ids`].
+    ///
+    /// Tables that do not maintain rebuildable id columns can use the default
+    /// no-op implementation.
+    fn refresh_rows_for_values(&mut self, _dirty_ids: &[Value], _next_ts: Value) -> bool {
         false
     }
 
@@ -217,6 +246,10 @@ pub trait Table: Any + Send + Sync {
     /// token if more rows remain. Only invoke `f` on rows that match the given
     /// constraints.
     ///
+    /// An implementation must not invoke `f` on a stale row, constrained or
+    /// not, so callers need not filter stale rows back out.
+    /// `tests/repro-stale-rows.egg` guards the constrained path.
+    ///
     /// This method is _not_ object safe, but it is used to define various
     /// "default" implementations of object-safe methods like `scan` and
     /// `pivot`.
@@ -247,6 +280,13 @@ pub trait Table: Any + Send + Sync {
         }
     }
 
+    /// Returns true if the table contains any stale rows (rows whose first column
+    /// has been set to [`Value::stale()`]). The default implementation returns `true`
+    /// (conservative). Tables that track stale-row counts should override this.
+    fn has_stale_rows(&self) -> bool {
+        true
+    }
+
     /// Filter a given subset of the table for the rows that are live
     fn refine_live(&self, subset: Subset) -> Subset {
         // NB: This relies on Value::stale() being strictly larger than any other value in the table.
@@ -272,6 +312,31 @@ pub trait Table: Any + Send + Sync {
     fn refine(&self, subset: Subset, cs: &[Constraint]) -> Subset {
         cs.iter()
             .fold(subset, |subset, c| self.refine_one(subset, c))
+    }
+
+    /// Filter a borrowed `subset` to the rows matching `cs` — and, when
+    /// `check_live` is set, to live rows — returning an owned subset.
+    ///
+    /// Equivalent to `to_owned` + [`Table::refine_live`] + [`Table::refine`];
+    /// implementors may fuse the copy and filter into a single pass.
+    fn refine_ref(&self, subset: SubsetRef, cs: &[Constraint], check_live: bool) -> Subset {
+        let mut owned = subset.to_owned(&with_pool_set(|ps| ps.get_pool()));
+        if check_live {
+            owned = self.refine_live(owned);
+        }
+        if cs.is_empty() {
+            owned
+        } else {
+            self.refine(owned, cs)
+        }
+    }
+
+    /// Whether `subset` contains at least one live row matching `cs`.
+    ///
+    /// Equivalent to checking that [`Table::refine_ref`] with `check_live` set
+    /// returns a nonempty subset; implementors may stop at the first match.
+    fn contains_match(&self, subset: SubsetRef, cs: &[Constraint]) -> bool {
+        self.refine_ref(subset, cs, true).size() != 0
     }
 
     /// An optional method for quickly generating a subset from a constraint.
@@ -381,41 +446,35 @@ impl<T: Table> TableWrapper for WrapperImpl<T> {
             out.add_row(row_id, row);
         })
     }
-    fn group_by_col(&self, table: &dyn Table, subset: SubsetRef, col: ColumnId) -> ColumnIndex {
+    fn for_each_col(
+        &self,
+        table: &dyn Table,
+        subset: SubsetRef,
+        col: ColumnId,
+        f: &mut dyn FnMut(RowId, Value),
+    ) {
         let table = table.as_any().downcast_ref::<T>().unwrap();
-        let mut res = ColumnIndex::new();
+        let col_idx = col.index();
         table.scan_generic(subset, |row_id, row| {
-            res.add_row(&[row[col.index()]], row_id);
+            f(row_id, row[col_idx]);
         });
-        res
     }
-    fn group_by_key(&self, table: &dyn Table, subset: SubsetRef, cols: &[ColumnId]) -> TupleIndex {
+
+    fn collect_col_pairs(
+        &self,
+        table: &dyn Table,
+        subset: SubsetRef,
+        col: ColumnId,
+        out: &mut Vec<(Value, RowId)>,
+    ) {
         let table = table.as_any().downcast_ref::<T>().unwrap();
-        let mut res = TupleIndex::new(cols.len());
-        match cols {
-            [] => {}
-            [col] => table.scan_generic(subset, |row_id, row| {
-                res.add_row(&[row[col.index()]], row_id);
-            }),
-            [x, y] => table.scan_generic(subset, |row_id, row| {
-                res.add_row(&[row[x.index()], row[y.index()]], row_id);
-            }),
-            [x, y, z] => table.scan_generic(subset, |row_id, row| {
-                res.add_row(&[row[x.index()], row[y.index()], row[z.index()]], row_id);
-            }),
-            _ => {
-                let mut scratch = SmallVec::<[Value; 8]>::new();
-                table.scan_generic(subset, |row_id, row| {
-                    for col in cols {
-                        scratch.push(row[col.index()]);
-                    }
-                    res.add_row(&scratch, row_id);
-                    scratch.clear();
-                });
-            }
-        }
-        res
+        let col_idx = col.index();
+        out.reserve(subset.size());
+        table.scan_generic(subset, |row_id, row| {
+            out.push((row[col_idx], row_id));
+        });
     }
+
     fn scan_project(
         &self,
         table: &dyn Table,
@@ -424,7 +483,7 @@ impl<T: Table> TableWrapper for WrapperImpl<T> {
         start: Offset,
         n: usize,
         cs: &[Constraint],
-        out: &mut TaggedRowBuffer,
+        out: &mut dyn RowSink,
     ) -> Option<Offset> {
         let table = table.as_any().downcast_ref::<T>().unwrap();
         match cols {
@@ -545,6 +604,8 @@ impl WrappedTable {
     /// Starting at the given [`Offset`] into `subset`, scan up to `n` rows and
     /// write them to `out`. Return the next starting offset. If no offset is
     /// returned then the subset has been scanned completely.
+    /// Rows written to `out` are never stale, so callers can take the buffer's
+    /// full contents.
     pub fn scan_bounded(
         &self,
         subset: SubsetRef,
@@ -555,18 +616,10 @@ impl WrappedTable {
         self.as_ref().scan_bounded(subset, start, n, out)
     }
 
-    /// Group the contents of the given subset by the given column.
-    pub(crate) fn group_by_col(&self, subset: SubsetRef, col: ColumnId) -> ColumnIndex {
-        self.as_ref().group_by_col(subset, col)
-    }
-
-    /// A multi-column vairant of [`WrappedTable::group_by_col`].
-    pub(crate) fn group_by_key(&self, subset: SubsetRef, cols: &[ColumnId]) -> TupleIndex {
-        self.as_ref().group_by_key(subset, cols)
-    }
-
     /// A variant fo [`WrappedTable::scan_bounded`] that projects a subset of
     /// columns and only appends rows that match the given constraints.
+    /// Rows written to `out` are never stale, so callers can take the buffer's
+    /// full contents.
     pub fn scan_project(
         &self,
         subset: SubsetRef,
@@ -574,7 +627,7 @@ impl WrappedTable {
         start: Offset,
         n: usize,
         cs: &[Constraint],
-        out: &mut TaggedRowBuffer,
+        out: &mut dyn RowSink,
     ) -> Option<Offset> {
         self.as_ref().scan_project(subset, cols, start, n, cs, out)
     }
@@ -582,16 +635,6 @@ impl WrappedTable {
     /// Return the contents of the subset as a [`TaggedRowBuffer`].
     pub fn scan(&self, subset: SubsetRef) -> TaggedRowBuffer {
         self.as_ref().scan(subset)
-    }
-
-    /// Return the number of rows currently stored in the table.
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Check if the table is empty.
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
     }
 
     pub(crate) fn lookup_row_vectorized(
@@ -645,8 +688,28 @@ pub(crate) trait TableWrapper: Send + Sync {
         n: usize,
         out: &mut TaggedRowBuffer,
     ) -> Option<Offset>;
-    fn group_by_col(&self, table: &dyn Table, subset: SubsetRef, col: ColumnId) -> ColumnIndex;
-    fn group_by_key(&self, table: &dyn Table, subset: SubsetRef, cols: &[ColumnId]) -> TupleIndex;
+    /// Scan each row in `subset`, calling `f(row_id, col_value)` for each.
+    /// Unlike `scan_project`, this writes directly to the callback with no
+    /// intermediate buffer.
+    fn for_each_col(
+        &self,
+        table: &dyn Table,
+        subset: SubsetRef,
+        col: ColumnId,
+        f: &mut dyn FnMut(RowId, Value),
+    );
+
+    /// Append `(col_value, row_id)` for each row in `subset` to `out`.
+    ///
+    /// Equivalent to [`TableWrapper::for_each_col`] pushing into `out`, but the
+    /// scan loop is monomorphized, avoiding a virtual callback per row.
+    fn collect_col_pairs(
+        &self,
+        table: &dyn Table,
+        subset: SubsetRef,
+        col: ColumnId,
+        out: &mut Vec<(Value, RowId)>,
+    );
 
     #[allow(clippy::too_many_arguments)]
     fn scan_project(
@@ -657,7 +720,7 @@ pub(crate) trait TableWrapper: Send + Sync {
         start: Offset,
         n: usize,
         cs: &[Constraint],
-        out: &mut TaggedRowBuffer,
+        out: &mut dyn RowSink,
     ) -> Option<Offset>;
 
     fn scan(&self, table: &dyn Table, subset: SubsetRef) -> TaggedRowBuffer {
@@ -728,14 +791,27 @@ impl WrappedTableRef<'_> {
         self.wrapper.scan_bounded(self.inner, subset, start, n, out)
     }
 
-    /// Group the contents of the given subset by the given column.
-    pub(crate) fn group_by_col(&self, subset: SubsetRef, col: ColumnId) -> ColumnIndex {
-        self.wrapper.group_by_col(self.inner, subset, col)
+    /// Scan each row in `subset` and call `f(row_id, col_value)` for each.
+    /// This is a zero-copy alternative to `scan_project` for single-column
+    /// scans over small subsets where an intermediate buffer is wasteful.
+    pub(crate) fn for_each_col(
+        &self,
+        subset: SubsetRef,
+        col: ColumnId,
+        f: &mut dyn FnMut(RowId, Value),
+    ) {
+        self.wrapper.for_each_col(self.inner, subset, col, f);
     }
 
-    /// A multi-column vairant of [`WrappedTable::group_by_col`].
-    pub(crate) fn group_by_key(&self, subset: SubsetRef, cols: &[ColumnId]) -> TupleIndex {
-        self.wrapper.group_by_key(self.inner, subset, cols)
+    /// Append `(col_value, row_id)` for each row in `subset` to `out`, using a
+    /// monomorphized scan loop (no per-row virtual call).
+    pub(crate) fn collect_col_pairs(
+        &self,
+        subset: SubsetRef,
+        col: ColumnId,
+        out: &mut Vec<(Value, RowId)>,
+    ) {
+        self.wrapper.collect_col_pairs(self.inner, subset, col, out);
     }
 
     /// A variant fo [`WrappedTable::scan_bounded`] that projects a subset of
@@ -747,7 +823,7 @@ impl WrappedTableRef<'_> {
         start: Offset,
         n: usize,
         cs: &[Constraint],
-        out: &mut TaggedRowBuffer,
+        out: &mut dyn RowSink,
     ) -> Option<Offset> {
         self.wrapper
             .scan_project(self.inner, subset, cols, start, n, cs, out)
@@ -756,11 +832,6 @@ impl WrappedTableRef<'_> {
     /// Return the contents of the subset as a [`TaggedRowBuffer`].
     pub fn scan(&self, subset: SubsetRef) -> TaggedRowBuffer {
         self.wrapper.scan(self.inner, subset)
-    }
-
-    /// Return the number of rows currently stored in the table.
-    pub fn len(&self) -> usize {
-        self.inner.len()
     }
 
     pub(crate) fn lookup_row_vectorized(

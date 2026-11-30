@@ -17,18 +17,15 @@ use std::{
 use crate::numeric_id::{DenseIdMap, IdVec, NumericId, define_id};
 use crossbeam_queue::SegQueue;
 use dashmap::SharedValue;
-use rayon::{
-    iter::{ParallelBridge, ParallelIterator},
-    prelude::*,
-};
 use rustc_hash::FxHasher;
 
 use crate::{
     ColumnId, CounterId, ExecutionState, Offset, SubsetRef, TableId, TaggedRowBuffer, Value,
     WrappedTable,
     common::{DashMap, IndexSet, SubsetTracker},
+    parallel,
     parallel_heuristics::{parallelize_inter_container_op, parallelize_intra_container_op},
-    table_spec::Rebuilder,
+    table_spec::{Rebuilder, ValueRebuilder},
 };
 
 #[cfg(test)]
@@ -73,6 +70,54 @@ pub struct ContainerValues {
     data: DenseIdMap<ContainerValueId, Box<dyn DynamicContainerEnv + Send + Sync>>,
 }
 
+/// Summary returned by container rebuild.
+///
+/// `changed` means some container entry changed during rebuild, either because
+/// its contents changed or because its outer id canonicalized.
+///
+/// `dirty_ids` is narrower: it records container ids whose semantics changed
+/// while their stored outer id stayed stable. Ordinary table rebuild already
+/// handles changed-id cases; these ids need a follow-up parent-row refresh.
+/// This includes containers that changed directly and containers whose
+/// contained containers changed in place.
+///
+/// For example, `l(vec-of(w(k(b))))` can rebuild to `l(vec-of(k(b)))` without
+/// changing the `Vec` id. The row is now newly matchable, but seminaive will
+/// miss it unless the parent row is retimestamped.
+#[derive(Clone, Default)]
+pub struct ContainerRebuildSummary {
+    changed: bool,
+    // Container ids whose semantics changed in a way that may not produce a
+    // fresh parent-row delta during ordinary table rebuild.
+    dirty_ids: IndexSet<Value>,
+}
+
+impl ContainerRebuildSummary {
+    /// Returns whether any container entry changed during rebuild.
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// Returns the container ids whose parent rows may need retimestamping.
+    pub fn dirty_ids(&self) -> &IndexSet<Value> {
+        &self.dirty_ids
+    }
+
+    fn note_change(&mut self) {
+        self.changed = true;
+    }
+
+    fn note_dirty_id(&mut self, value: Value) {
+        self.changed = true;
+        self.dirty_ids.insert(value);
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.changed |= other.changed;
+        self.dirty_ids.extend(other.dirty_ids);
+    }
+}
+
 impl ContainerValues {
     pub fn new() -> Self {
         Default::default()
@@ -114,46 +159,99 @@ impl ContainerValues {
         env.get_or_insert(&container, exec_state)
     }
 
+    /// Rebuild a single container value by remapping each contained value
+    /// through `remap`, returning the (possibly new) interned value, or `None`
+    /// if `value` is not a registered container of the type behind `type_id`.
+    ///
+    /// The original container is left alone; the result is interned separately.
+    ///
+    /// Unlike [`ContainerValues::rebuild_all`], which drives rebuilds off the
+    /// backend union-find, the caller supplies the remapping explicitly and
+    /// identifies the container type dynamically by its [`TypeId`].
+    pub fn rebuild_val_with(
+        &self,
+        type_id: TypeId,
+        value: Value,
+        exec_state: &mut ExecutionState,
+        remap: &(dyn Fn(Value) -> Value + Send + Sync),
+    ) -> Option<Value> {
+        let id = self.container_ids.get(&type_id)?;
+        let env = self.data.get(id)?;
+        env.rebuild_val_with(value, exec_state, remap)
+    }
+
     /// Apply the given rebuild to the contents of each container.
     pub fn rebuild_all(
         &mut self,
         table_id: TableId,
         table: &WrappedTable,
         exec_state: &mut ExecutionState,
-    ) -> bool {
+    ) -> ContainerRebuildSummary {
         let Some(rebuilder) = table.rebuilder(&[]) else {
-            return false;
+            return Default::default();
         };
         let to_scan = rebuilder.hint_col().map(|_| {
             // We may attempt an incremental rebuild.
             self.subset_tracker.recent_updates(table_id, table)
         });
-        if parallelize_inter_container_op(self.data.next_id().index()) {
-            self.data
-                .iter_mut()
-                .zip(std::iter::repeat_with(|| exec_state.clone()))
-                .par_bridge()
-                .map(|((_, env), mut exec_state)| {
-                    env.apply_rebuild(
-                        table,
-                        &*rebuilder,
-                        to_scan.as_ref().map(|x| x.as_ref()),
-                        &mut exec_state,
-                    )
-                })
-                .max()
-                .unwrap_or(false)
+        let mut summary = if parallelize_inter_container_op(self.data.next_id().index()) {
+            parallel::map_dense_id_map_mut(&mut self.data, |_, env| {
+                let mut exec_state = exec_state.clone();
+                env.apply_rebuild(
+                    table,
+                    &*rebuilder,
+                    to_scan.as_ref().map(|x| x.as_ref()),
+                    &mut exec_state,
+                )
+            })
+            .into_iter()
+            .fold(ContainerRebuildSummary::default(), |mut acc, summary| {
+                acc.extend(summary);
+                acc
+            })
         } else {
-            let mut changed = false;
+            let mut summary = ContainerRebuildSummary::default();
             for (_, env) in self.data.iter_mut() {
-                changed |= env.apply_rebuild(
+                summary.extend(env.apply_rebuild(
                     table,
                     &*rebuilder,
                     to_scan.as_ref().map(|x| x.as_ref()),
                     exec_state,
-                );
+                ));
             }
-            changed
+            summary
+        };
+        self.expand_dirty_id_closure(&mut summary);
+        summary
+    }
+
+    /// Add ancestor containers to the dirty-id set until it is transitively closed.
+    ///
+    /// A rebuild can change a container's semantics in place without changing
+    /// its id. If that container is itself stored inside another container,
+    /// the parent container has also changed semantically even though no direct
+    /// rebuild touched its contents. For example, with
+    /// `(p (vec-of (vec-of (w (b)))))` and `(rewrite (w x) x)`, the inner
+    /// `Vec` rebuilds in place to `vec-of (b)`. Without this closure, only the
+    /// inner `Vec` id is dirty; the outer `Vec` row is not retimestamped, so a
+    /// later rule like `(rewrite (p (vec-of (vec-of (b)))) (b))` can miss the
+    /// newly matchable parent row.
+    fn expand_dirty_id_closure(&self, summary: &mut ContainerRebuildSummary) {
+        let mut frontier = summary.dirty_ids.clone();
+        let mut seen = frontier.iter().copied().collect::<IndexSet<_>>();
+
+        while !frontier.is_empty() {
+            let mut next = IndexSet::default();
+            for (_, env) in self.data.iter() {
+                env.extend_containers_containing(&frontier, &mut next);
+            }
+            frontier.clear();
+            for value in next {
+                if seen.insert(value) {
+                    summary.note_dirty_id(value);
+                    frontier.insert(value);
+                }
+            }
         }
     }
 
@@ -180,11 +278,11 @@ impl ContainerValues {
 /// rebuilding of container contents and merging containers that become equal after a rebuild pass
 /// has taken place.
 pub trait ContainerValue: Hash + Eq + Clone + Send + Sync + 'static {
-    /// Rebuild an additional container in place according the the given [`Rebuilder`].
+    /// Rebuild an additional container in place according the the given [`ValueRebuilder`].
     ///
     /// If this method returns `false` then the container must not have been modified (i.e. it must
     /// hash to the same value, and compare equal to a copy of itself before the call).
-    fn rebuild_contents(&mut self, rebuilder: &dyn Rebuilder) -> bool;
+    fn rebuild_contents(&mut self, rebuilder: &dyn ValueRebuilder) -> bool;
 
     /// Iterate over the contents of the container.
     ///
@@ -203,7 +301,22 @@ pub trait DynamicContainerEnv: Any + dyn_clone::DynClone + Send + Sync {
         rebuilder: &dyn Rebuilder,
         subset: Option<SubsetRef>,
         exec_state: &mut ExecutionState,
-    ) -> bool;
+    ) -> ContainerRebuildSummary;
+    /// Add ids for containers in this environment that contain any `values`.
+    ///
+    /// This uses the container content index populated from
+    /// [`ContainerValue::iter`] and lets callers climb from dirty child ids to
+    /// all directly containing parent container ids.
+    fn extend_containers_containing(&self, values: &IndexSet<Value>, out: &mut IndexSet<Value>);
+    /// Rebuild the single container `value` by remapping each contained value
+    /// through `remap`, returning the (possibly new) interned value, or `None`
+    /// if `value` is not registered in this environment.
+    fn rebuild_val_with(
+        &self,
+        value: Value,
+        exec_state: &mut ExecutionState,
+        remap: &(dyn Fn(Value) -> Value + Send + Sync),
+    ) -> Option<Value>;
 }
 
 // Implements `Clone` for `Box<dyn DynamicContainerEnv>`.
@@ -236,23 +349,44 @@ impl<C: ContainerValue> DynamicContainerEnv for ContainerEnv<C> {
         rebuilder: &dyn Rebuilder,
         subset: Option<SubsetRef>,
         exec_state: &mut ExecutionState,
-    ) -> bool {
-        if let Some(subset) = subset {
-            if incremental_rebuild(
+    ) -> ContainerRebuildSummary {
+        if let Some(subset) = subset
+            && incremental_rebuild(
                 subset.size(),
                 self.to_id.len(),
                 parallelize_intra_container_op(self.to_id.len()),
-            ) {
-                return self.apply_rebuild_incremental(
-                    table,
-                    rebuilder,
-                    exec_state,
-                    subset,
-                    rebuilder.hint_col().unwrap(),
-                );
-            }
+            )
+        {
+            return self.apply_rebuild_incremental(
+                table,
+                rebuilder,
+                exec_state,
+                subset,
+                rebuilder.hint_col().unwrap(),
+            );
         }
         self.apply_rebuild_nonincremental(rebuilder, exec_state)
+    }
+
+    fn extend_containers_containing(&self, values: &IndexSet<Value>, out: &mut IndexSet<Value>) {
+        for value in values {
+            if let Some(containers) = self.val_index.get(value) {
+                out.extend(containers.iter().copied());
+            }
+        }
+    }
+
+    fn rebuild_val_with(
+        &self,
+        value: Value,
+        exec_state: &mut ExecutionState,
+        remap: &(dyn Fn(Value) -> Value + Send + Sync),
+    ) -> Option<Value> {
+        // Clone out of the guard before re-interning to avoid deadlocking on
+        // the underlying map.
+        let mut container = self.get_container(value)?.clone();
+        container.rebuild_contents(&ClosureRebuilder { remap });
+        Some(self.get_or_insert(&container, exec_state))
     }
 }
 
@@ -312,7 +446,7 @@ impl<C: ContainerValue> ContainerEnv<C> {
         }
     }
 
-    fn insert_owned(&self, container: C, value: Value, exec_state: &mut ExecutionState) {
+    fn insert_owned(&self, container: C, value: Value, exec_state: &mut ExecutionState) -> Value {
         let hc = hash_container(&container);
         let target_map = self.to_id.determine_map(&container);
         match self.to_id.entry(container) {
@@ -329,6 +463,7 @@ impl<C: ContainerValue> ContainerEnv<C> {
                         index.insert(result);
                     }
                 }
+                result
             }
             dashmap::Entry::Vacant(vacant_entry) => {
                 self.to_container.insert(value, (hc as usize, target_map));
@@ -336,9 +471,34 @@ impl<C: ContainerValue> ContainerEnv<C> {
                     self.val_index.entry(val).or_default().insert(value);
                 }
                 vacant_entry.insert(value);
+                value
             }
         }
     }
+
+    fn reinsert_incremental(
+        &self,
+        container: C,
+        old_id: Value,
+        rebuilt_id: Value,
+        container_changed: bool,
+        exec_state: &mut ExecutionState,
+        summary: &mut ContainerRebuildSummary,
+    ) {
+        if container_changed || rebuilt_id != old_id {
+            summary.note_change();
+        }
+        if rebuilt_id != old_id {
+            // Parent rows will get a real delta from ordinary table rebuild, so
+            // we only need an explicit refresh when the outer id stayed stable.
+            self.to_container.remove(&old_id);
+        }
+        let actual = self.insert_owned(container, rebuilt_id, exec_state);
+        if container_changed && rebuilt_id == old_id && actual == old_id {
+            summary.note_dirty_id(old_id);
+        }
+    }
+
     fn apply_rebuild_incremental(
         &mut self,
         table: &WrappedTable,
@@ -346,14 +506,14 @@ impl<C: ContainerValue> ContainerEnv<C> {
         exec_state: &mut ExecutionState,
         to_scan: SubsetRef,
         search_col: ColumnId,
-    ) -> bool {
+    ) -> ContainerRebuildSummary {
         // NB: there is no parallel implementation as of now.
         //
         // Implementing one should be straightforward, but we should wait for a real benchmark that
         // requires it. It's possible that incremental rebuilding will only be profitable when the
         // total number of ids to rebuild is small, in which case the overhead of parallelism may
         // not be worth it in the first place.
-        let mut changed = false;
+        let mut summary = ContainerRebuildSummary::default();
         let mut buf = TaggedRowBuffer::new(1);
         table.scan_project(
             to_scan,
@@ -382,24 +542,88 @@ impl<C: ContainerValue> ContainerEnv<C> {
             else {
                 continue;
             };
-            changed |= container.rebuild_contents(rebuilder);
-            self.insert_owned(container, id, exec_state);
+            let rebuilt_id = rebuilder.rebuild_val(id);
+            let container_changed = container.rebuild_contents(rebuilder);
+            self.reinsert_incremental(
+                container,
+                id,
+                rebuilt_id,
+                container_changed,
+                exec_state,
+                &mut summary,
+            );
         }
-        changed
+        summary
     }
 
     fn apply_rebuild_nonincremental(
         &mut self,
         rebuilder: &dyn Rebuilder,
         exec_state: &mut ExecutionState,
-    ) -> bool {
+    ) -> ContainerRebuildSummary {
         if parallelize_inter_container_op(self.to_id.len()) {
             return self.apply_rebuild_nonincremental_parallel(rebuilder, exec_state);
         }
-        let mut changed = false;
+        let mut summary = ContainerRebuildSummary::default();
         let mut to_reinsert = Vec::new();
         let shards = self.to_id.shards_mut();
         for shard in shards.iter_mut() {
+            let shard = shard.get_mut();
+            // SAFETY: the iterator does not outlive `shard`.
+            for bucket in unsafe { shard.iter() } {
+                // SAFETY: the bucket is valid; we just got it from the iterator.
+                let (container, val) = unsafe { bucket.as_mut() };
+                let old_val = *val.get();
+                let new_val = rebuilder.rebuild_val(old_val);
+                let container_changed = container.rebuild_contents(rebuilder);
+                if !container_changed && new_val == old_val {
+                    // Nothing changed about this entry. Leave it in place.
+                    continue;
+                }
+                summary.note_change();
+                if container_changed {
+                    // The container changed. Remove both map entries then reinsert.
+                    // SAFETY: This is a valid bucket. Furthermore, iterators remain valid if
+                    // buckets they have already yielded have been removed.
+                    let ((container, _), _) = unsafe { shard.remove(bucket) };
+                    self.to_container.remove(&old_val);
+                    to_reinsert.push((container, new_val, new_val == old_val));
+                } else {
+                    // Just the value changed. Leave the container in place.
+                    *val.get_mut() = new_val;
+                    let prev = self.to_container.remove(&old_val).unwrap().1;
+                    self.to_container.insert(new_val, prev);
+                }
+            }
+        }
+        for (container, val, stable_id) in to_reinsert {
+            let actual = self.insert_owned(container, val, exec_state);
+            // Refresh only when rebuild changed container semantics in place.
+            // If the outer id changed, ordinary table rebuild already creates a
+            // fresh parent-row delta for seminaive to follow.
+            if stable_id && actual == val {
+                summary.note_dirty_id(val);
+            }
+        }
+        summary
+    }
+
+    fn apply_rebuild_nonincremental_parallel(
+        &mut self,
+        rebuilder: &dyn Rebuilder,
+        exec_state: &mut ExecutionState,
+    ) -> ContainerRebuildSummary {
+        // This is very similar to the serial variant. The main difference is that
+        // `to_reinsert` isn't a flat vector. It's instead a vector of queues - one per
+        // destination map shard. This lets us do a bulk insertion in parallel without having
+        // to grab a lock per container.
+        let mut to_reinsert =
+            IdVec::<usize /* to_id shard */, SegQueue<(C, Value, bool)>>::default();
+        to_reinsert.resize_with(self.to_id.shards().len(), Default::default);
+
+        let shards = self.to_id.shards_mut();
+        let changed = parallel::map_mut(shards, |_, shard| {
+            let mut changed = false;
             let shard = shard.get_mut();
             // SAFETY: the iterator does not outlive `shard`.
             for bucket in unsafe { shard.iter() } {
@@ -419,7 +643,14 @@ impl<C: ContainerValue> ContainerEnv<C> {
                     // buckets they have already yielded have been removed.
                     let ((container, _), _) = unsafe { shard.remove(bucket) };
                     self.to_container.remove(&old_val);
-                    to_reinsert.push((container, new_val));
+                    // Spooky: we're using `to_container` to determine the shard for
+                    // `to_id`. We are assuming that the # shards determination is
+                    // deterministic here. There is a debug assertion in `get_or_insert`
+                    // that attempts to verify this.
+                    let shard = self
+                        .to_container
+                        .determine_shard(hash_container(&container) as usize);
+                    to_reinsert[shard].push((container, new_val, new_val == old_val));
                 } else {
                     // Just the value changed. Leave the container in place.
                     *val.get_mut() = new_val;
@@ -427,122 +658,76 @@ impl<C: ContainerValue> ContainerEnv<C> {
                     self.to_container.insert(new_val, prev);
                 }
             }
-        }
-        for (container, val) in to_reinsert {
-            self.insert_owned(container, val, exec_state);
-        }
-        changed
-    }
+            changed
+        })
+        .into_iter()
+        .any(|changed| changed);
 
-    fn apply_rebuild_nonincremental_parallel(
-        &mut self,
-        rebuilder: &dyn Rebuilder,
-        exec_state: &mut ExecutionState,
-    ) -> bool {
-        // This is very similar to the serial variant. The main difference is that
-        // `to_reinsert` isn't a flat vector. It's instead a vector of queues - one per
-        // destination map shard. This lets us do a bulk insertion in parallel without having
-        // to grab a lock per container.
-        let mut to_reinsert = IdVec::<usize /* to_id shard */, SegQueue<(C, Value)>>::default();
-        to_reinsert.resize_with(self.to_id.shards().len(), Default::default);
-
-        let shards = self.to_id.shards_mut();
-        let changed = shards
-            .par_iter_mut()
-            .map(|shard| {
-                let mut changed = false;
-                let shard = shard.get_mut();
-                // SAFETY: the iterator does not outlive `shard`.
-                for bucket in unsafe { shard.iter() } {
-                    // SAFETY: the bucket is valid; we just got it from the iterator.
-                    let (container, val) = unsafe { bucket.as_mut() };
-                    let old_val = *val.get();
-                    let new_val = rebuilder.rebuild_val(old_val);
-                    let container_changed = container.rebuild_contents(rebuilder);
-                    if !container_changed && new_val == old_val {
-                        // Nothing changed about this entry. Leave it in place.
-                        continue;
-                    }
-                    changed = true;
-                    if container_changed {
-                        // The container changed. Remove both map entries then reinsert.
-                        // SAFETY: This is a valid bucket. Furthermore, iterators remain valid if
-                        // buckets they have already yielded have been removed.
-                        let ((container, _), _) = unsafe { shard.remove(bucket) };
-                        self.to_container.remove(&old_val);
-                        // Spooky: we're using `to_container` to determine the shard for
-                        // `to_id`. We are assuming that the # shards determination is
-                        // deterministic here. There is a debug assertion in `get_or_insert`
-                        // that attempts to verify this.
-                        let shard = self
-                            .to_container
-                            .determine_shard(hash_container(&container) as usize);
-                        to_reinsert[shard].push((container, new_val));
-                    } else {
-                        // Just the value changed. Leave the container in place.
-                        *val.get_mut() = new_val;
-                        let prev = self.to_container.remove(&old_val).unwrap().1;
-                        self.to_container.insert(new_val, prev);
-                    }
-                }
-                changed
-            })
-            .max()
-            .unwrap_or(false);
-
-        shards
-            .iter_mut()
-            .enumerate()
-            .map(|(i, shard)| (i, shard, exec_state.clone()))
-            .par_bridge()
-            .for_each(|(shard_id, shard, mut exec_state)| {
-                // This bit is a real slog. Once Dashmap updates from RawTable to HashTable for
-                // the underlying shard, this will get a little better.
-                //
-                // NB: We are probably leaving some paralellism on the floor with these calls
-                // to `to_container` and `val_index`.
-                let shard = shard.get_mut();
-                let queue = &to_reinsert[shard_id];
-                while let Some((container, val)) = queue.pop() {
-                    let hc = hash_container(&container);
-                    let target_map = self.to_container.determine_shard(hc as usize);
-                    match shard.find_or_find_insert_slot(
-                        hc,
-                        |(c, _)| c == &container,
-                        |(c, _)| hash_container(c),
-                    ) {
-                        Ok(bucket) => {
-                            // SAFETY: the bucket is valid; we just got it from the shard and
-                            // we have not done any operations that can invalidate the bucket.
-                            let (container, val_slot) = unsafe { bucket.as_mut() };
-                            let old_val = *val_slot.get();
-                            let result = (self.merge_fn)(&mut exec_state, old_val, val);
-                            if result != old_val {
-                                self.to_container.remove(&old_val);
-                                self.to_container.insert(result, (hc as usize, target_map));
-                                *val_slot.get_mut() = result;
-                                for val in container.iter() {
-                                    let mut index = self.val_index.entry(val).or_default();
-                                    index.swap_remove(&old_val);
-                                    index.insert(result);
-                                }
+        let dirty_ids = SegQueue::new();
+        parallel::for_each_mut(shards, |shard_id, shard| {
+            let mut exec_state = exec_state.clone();
+            // This bit is a real slog. Once Dashmap updates from RawTable to HashTable for
+            // the underlying shard, this will get a little better.
+            //
+            // NB: We are probably leaving some paralellism on the floor with these calls
+            // to `to_container` and `val_index`.
+            let shard = shard.get_mut();
+            let queue = &to_reinsert[shard_id];
+            while let Some((container, val, stable_id)) = queue.pop() {
+                let hc = hash_container(&container);
+                let target_map = self.to_container.determine_shard(hc as usize);
+                match shard.find_or_find_insert_slot(
+                    hc,
+                    |(c, _)| c == &container,
+                    |(c, _)| hash_container(c),
+                ) {
+                    Ok(bucket) => {
+                        // SAFETY: the bucket is valid; we just got it from the shard and
+                        // we have not done any operations that can invalidate the bucket.
+                        let (container, val_slot) = unsafe { bucket.as_mut() };
+                        let old_val = *val_slot.get();
+                        let result = (self.merge_fn)(&mut exec_state, old_val, val);
+                        if result != old_val {
+                            self.to_container.remove(&old_val);
+                            self.to_container.insert(result, (hc as usize, target_map));
+                            *val_slot.get_mut() = result;
+                            for val in container.iter() {
+                                let mut index = self.val_index.entry(val).or_default();
+                                index.swap_remove(&old_val);
+                                index.insert(result);
                             }
                         }
-                        Err(slot) => {
-                            self.to_container.insert(val, (hc as usize, target_map));
-                            for v in container.iter() {
-                                self.val_index.entry(v).or_default().insert(val);
-                            }
-                            // SAFETY: We just got this slot from `find_or_find_insert_slot`
-                            // and we have not mutated the map at all since then.
-                            unsafe {
-                                shard.insert_in_slot(hc, slot, (container, SharedValue::new(val)));
-                            }
+                        // As in the serial path, only same-id semantic
+                        // changes need an explicit parent-row refresh.
+                        if stable_id && result == val {
+                            dirty_ids.push(val);
+                        }
+                    }
+                    Err(slot) => {
+                        self.to_container.insert(val, (hc as usize, target_map));
+                        for v in container.iter() {
+                            self.val_index.entry(v).or_default().insert(val);
+                        }
+                        // SAFETY: We just got this slot from `find_or_find_insert_slot`
+                        // and we have not mutated the map at all since then.
+                        unsafe {
+                            shard.insert_in_slot(hc, slot, (container, SharedValue::new(val)));
+                        }
+                        if stable_id {
+                            dirty_ids.push(val);
                         }
                     }
                 }
-            });
-        changed
+            }
+        });
+        let mut summary = ContainerRebuildSummary::default();
+        if changed {
+            summary.note_change();
+        }
+        while let Some(value) = dirty_ids.pop() {
+            summary.note_dirty_id(value);
+        }
+        summary
     }
 
     fn get_container(&self, value: Value) -> Option<impl Deref<Target = C> + '_> {
@@ -577,18 +762,23 @@ impl<C: ContainerValue> ContainerEnv<C> {
     }
 }
 
-fn incremental_rebuild(_uf_size: usize, _table_size: usize, _parallel: bool) -> bool {
-    #[cfg(debug_assertions)]
-    {
-        use rand::Rng;
-        rand::rng().random_bool(0.5)
+fn incremental_rebuild(uf_size: usize, table_size: usize, parallel: bool) -> bool {
+    if parallel {
+        table_size > 1000 && uf_size * 512 <= table_size
+    } else {
+        table_size > 1000 && uf_size * 8 <= table_size
     }
-    #[cfg(not(debug_assertions))]
-    {
-        if _parallel {
-            _table_size > 1000 && _uf_size * 512 <= _table_size
-        } else {
-            _table_size > 1000 && _uf_size * 8 <= _table_size
-        }
+}
+
+/// A [`ValueRebuilder`] that remaps individual values through a caller-supplied
+/// closure. Used by [`ContainerValues::rebuild_val_with`] to rebuild a single
+/// container against an explicit value mapping rather than a backend union-find.
+struct ClosureRebuilder<'a> {
+    remap: &'a (dyn Fn(Value) -> Value + Send + Sync),
+}
+
+impl ValueRebuilder for ClosureRebuilder<'_> {
+    fn rebuild_val(&self, val: Value) -> Value {
+        (self.remap)(val)
     }
 }

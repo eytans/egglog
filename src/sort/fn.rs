@@ -6,16 +6,28 @@
 //! To create a function value, use the `(unstable-fn "name" [<partial args>])` primitive and to apply it use the `(unstable-app function arg1 arg2 ...)` primitive.
 //! The number of args must match the number of arguments in the function sort.
 //!
-//!
 //! The value is stored similar to the `vec` sort, as an index into a set, where each item in
 //! the set is a `(Symbol, Vec<(Sort, Value)>)` pairs. The Symbol is the function name, and the `Vec<(Sort, Value)>` is
 //! the list of partially applied arguments.
+use std::any::TypeId;
 use std::sync::Mutex;
+
+use crate::exec_state::Internal;
+use enum_map::EnumMap;
 
 use super::*;
 
 #[derive(Clone, Debug)]
-pub struct FunctionContainer(ResolvedFunctionId, pub Vec<(ArcSort, Value)>, pub String);
+pub struct FunctionContainer(
+    pub ResolvedFunctionId,
+    pub Vec<(ArcSort, Value)>,
+    pub String,
+    /// Pre-registered panic id used by `FunctionContainer::apply`
+    /// on capability mismatch (see [`ResolvedFunction::panic_id`]).
+    /// Excluded from equality/hash — two function values that differ
+    /// only in their panic id are still the same function value.
+    pub ExternalFunctionId,
+);
 
 // implement hash and equality based on values only not arcsorts, since
 // arcsorts are not comparable and any two values that are equal must have the same sort
@@ -42,7 +54,7 @@ impl Hash for FunctionContainer {
 }
 
 impl ContainerValue for FunctionContainer {
-    fn rebuild_contents(&mut self, rebuilder: &dyn Rebuilder) -> bool {
+    fn rebuild_contents(&mut self, rebuilder: &dyn ValueRebuilder) -> bool {
         let mut changed = false;
         for (s, old) in &mut self.1 {
             if s.is_eq_sort() || s.is_eq_container_sort() {
@@ -57,7 +69,6 @@ impl ContainerValue for FunctionContainer {
         self.1.iter().map(|(_, v)| v).copied()
     }
 }
-
 #[derive(Debug)]
 pub struct FunctionSort {
     name: String,
@@ -95,33 +106,47 @@ impl Presort for FunctionSort {
         typeinfo: &mut TypeInfo,
         name: String,
         args: &[Expr],
+        span: Span,
     ) -> Result<ArcSort, TypeError> {
-        if let [inputs, Expr::Var(span, output)] = args {
+        if let [inputs, Expr::Var(output_span, output)] = args {
             let output_sort = typeinfo
                 .get_sort_by_name(output)
-                .ok_or(TypeError::UndefinedSort(output.clone(), span.clone()))?;
+                .ok_or(TypeError::UndefinedSort(
+                    output.clone(),
+                    output_span.clone(),
+                ))?;
 
             let input_sorts = match inputs {
                 Expr::Call(_, first, rest_args) => {
-                    let all_args = once(first).chain(rest_args.iter().map(|arg| {
+                    let mut input_names = vec![first];
+                    for arg in rest_args {
                         if let Expr::Var(_, arg) = arg {
-                            arg
+                            input_names.push(arg);
                         } else {
-                            panic!("function sort must be called with list of input sorts");
+                            return Err(TypeError::BadPresortArguments(
+                                Self::presort_name().to_owned(),
+                                arg.span(),
+                            ));
                         }
-                    }));
-                    all_args
+                    }
+                    input_names
+                        .into_iter()
                         .map(|arg| {
                             typeinfo
                                 .get_sort_by_name(arg)
-                                .ok_or(TypeError::UndefinedSort(arg.clone(), span.clone()))
+                                .ok_or(TypeError::UndefinedSort(arg.clone(), output_span.clone()))
                                 .cloned()
                         })
                         .collect::<Result<Vec<_>, _>>()?
                 }
                 // an empty list of inputs args is parsed as a unit literal
                 Expr::Lit(_, Literal::Unit) => vec![],
-                _ => panic!("function sort must be called with list of input sorts"),
+                _ => {
+                    return Err(TypeError::BadPresortArguments(
+                        Self::presort_name().to_owned(),
+                        inputs.span(),
+                    ));
+                }
             };
 
             Ok(Arc::new(Self {
@@ -131,7 +156,10 @@ impl Presort for FunctionSort {
                 partial_arcsorts: Arc::new(Mutex::new(vec![])),
             }))
         } else {
-            panic!("function sort must be called with list of input args and output sort");
+            Err(TypeError::BadPresortArguments(
+                Self::presort_name().to_owned(),
+                span,
+            ))
         }
     }
 }
@@ -161,7 +189,9 @@ impl Sort for FunctionSort {
     }
 
     fn is_eq_container_sort(&self) -> bool {
-        self.inputs.iter().any(|s| s.is_eq_sort())
+        self.inputs
+            .iter()
+            .any(|s| s.is_eq_sort() || s.is_eq_container_sort())
     }
 
     fn serialized_name(&self, container_values: &ContainerValues, value: Value) -> String {
@@ -187,14 +217,23 @@ impl Sort for FunctionSort {
     }
 
     fn register_primitives(self: Arc<Self>, eg: &mut EGraph) {
-        eg.add_primitive(Ctor {
-            name: "unstable-fn".into(),
-            function: self.clone(),
-        });
-        eg.add_primitive(Apply {
-            name: "unstable-app".into(),
-            function: self.clone(),
-        });
+        eg.add_pure_primitive(
+            Ctor {
+                name: "unstable-fn".into(),
+                function: self.clone(),
+            },
+            None,
+        );
+        eg.add_pure_primitive(
+            Apply {
+                name: "unstable-app".into(),
+                function: self.clone(),
+            },
+            None,
+        );
+
+        register_vec_primitives_for_function(eg, self.clone());
+        register_multiset_primitives_for_function(eg, self.clone());
     }
 
     fn value_type(&self) -> Option<TypeId> {
@@ -206,8 +245,8 @@ impl Sort for FunctionSort {
         container_values: &ContainerValues,
         value: Value,
         termdag: &mut TermDag,
-        mut element_terms: Vec<Term>,
-    ) -> Term {
+        mut element_terms: Vec<TermId>,
+    ) -> TermId {
         let name = &container_values
             .get_val::<FunctionContainer>(value)
             .unwrap()
@@ -251,9 +290,9 @@ impl TypeConstraint for FunctionCTorTypeConstraint {
         // If first arg is a literal string and we know the name of the function and can use that to know what
         // types to expect
         if let AtomTerm::Literal(_, Literal::String(ref name)) = arguments[0] {
+            // The arguments contains the return sort as well as the function name
+            let n_partial_args = arguments.len() - 2;
             if let Some(func_type) = typeinfo.get_func_type(name) {
-                // The arguments contains the return sort as well as the function name
-                let n_partial_args = arguments.len() - 2;
                 // the number of partial args must match the number of inputs from the func type minus the number from
                 // this function sort
                 if self.function.inputs.len() + n_partial_args != func_type.input.len() {
@@ -305,6 +344,82 @@ impl TypeConstraint for FunctionCTorTypeConstraint {
                     .chain(once(output_sort_constraint))
                     .collect();
             }
+
+            if let Some(primitives) = typeinfo.get_prims(name) {
+                // Primitive targets are checked by asking each overload whether
+                // a full call would typecheck after stitching together:
+                //
+                //   explicit partial args from `(unstable-fn "name" ...)`
+                //   + synthetic future args from the requested UnstableFn sort
+                //   + one synthetic output term
+                //
+                // For example, `(unstable-fn "+" old)` as `UnstableFn (i64) i64`
+                // checks each `+` overload as though it were called with
+                // `(old, future_arg) -> future_output`. The i64 overload matches;
+                // f64/string/etc. overloads become impossible constraints. If
+                // `old` is omitted, the same sort only provides one future arg,
+                // so no binary `+` overload has enough arguments to match.
+                let mut primitive_constraints = Vec::with_capacity(primitives.len());
+                for primitive in primitives {
+                    let mut primitive_args = arguments[1..arguments.len() - 1].to_vec();
+                    primitive_constraints.push(Vec::new());
+                    let alternative_constraints = primitive_constraints.last_mut().unwrap();
+                    for (index, sort) in self
+                        .function
+                        .inputs
+                        .iter()
+                        .chain(once(&self.function.output))
+                        .enumerate()
+                    {
+                        let term = AtomTerm::Var(
+                            self.span.clone(),
+                            format!(
+                                "__unstable_fn_target_{}_{}_arg_{index}",
+                                name,
+                                self.function.name()
+                            ),
+                        );
+                        alternative_constraints
+                            .push(constraint::assign(term.clone(), sort.clone()));
+                        primitive_args.push(term);
+                    }
+                    alternative_constraints.extend(
+                        primitive
+                            .primitive
+                            .get_type_constraints(&self.span)
+                            .get(&primitive_args, typeinfo),
+                    );
+                }
+
+                // No alternatives is defensive, one alternative is ordinary
+                // non-overloaded primitive resolution, and multiple alternatives
+                // are overloaded primitives such as `+`; the xor lets the type
+                // solver pick exactly one viable overload.
+                return match primitive_constraints.len() {
+                    0 => vec![constraint::impossible(
+                        constraint::ImpossibleConstraint::ArityMismatch {
+                            atom: core::Atom {
+                                span: self.span.clone(),
+                                head: self.name.clone(),
+                                args: arguments.to_vec(),
+                            },
+                            expected: n_partial_args + self.function.inputs.len() + 2,
+                        },
+                    )],
+                    1 => once(output_sort_constraint)
+                        .chain(primitive_constraints.pop().unwrap())
+                        .collect(),
+                    _ => vec![
+                        output_sort_constraint,
+                        constraint::xor(
+                            primitive_constraints
+                                .into_iter()
+                                .map(constraint::and)
+                                .collect(),
+                        ),
+                    ],
+                };
+            }
         }
 
         // Otherwise we just try assuming it's this function, we don't know if it is or not
@@ -322,6 +437,11 @@ struct Ctor {
     function: Arc<FunctionSort>,
 }
 
+// `Ctor` (`unstable-fn "name" [...]`) builds a `FunctionContainer` and
+// interns it via `register_container`. Container interning is idempotent,
+// so it's safe in every context; declaring `State = PureState`
+// permits this primitive inside rule queries, actions, and global
+// contexts alike.
 impl Primitive for Ctor {
     fn name(&self) -> &str {
         &self.name
@@ -334,14 +454,21 @@ impl Primitive for Ctor {
             span: span.clone(),
         })
     }
+}
 
-    fn apply(&self, exec_state: &mut ExecutionState, args: &[Value]) -> Option<Value> {
+impl PurePrim for Ctor {
+    fn apply<'a, 'db>(
+        &self,
+        mut state: crate::PureState<'a, 'db>,
+        args: &[Value],
+    ) -> Option<Value> {
         let (rf, args) = args.split_first().unwrap();
         let ResolvedFunction {
             id,
             partial_arcsorts,
             name,
-        } = exec_state.base_values().unwrap(*rf);
+            panic_id,
+        } = state.base_values().unwrap(*rf);
         self.function
             .partial_arcsorts
             .lock()
@@ -352,13 +479,8 @@ impl Primitive for Ctor {
             .zip(args)
             .map(|(b, x)| (b.clone(), *x))
             .collect();
-        let y = FunctionContainer(id, args, name);
-        Some(
-            exec_state
-                .clone()
-                .container_values()
-                .register_val(y, exec_state),
-        )
+        let y = FunctionContainer(id, args, name, panic_id);
+        Some(state.register_container(y))
     }
 }
 
@@ -367,6 +489,14 @@ pub struct ResolvedFunction {
     pub id: ResolvedFunctionId,
     pub partial_arcsorts: Vec<ArcSort>,
     pub name: String,
+    /// Pre-registered runtime-panic id used by `FunctionContainer::apply`
+    /// when an `unstable-fn` value is applied in a context where its
+    /// wrapped function isn't valid (e.g. constructor minting in a
+    /// rule body without `:naive`). Calling this id writes a
+    /// descriptive message to the egraph's panic side channel and
+    /// triggers early stop, so `run_rules` returns an `Err` rather
+    /// than the calling thread unwinding.
+    pub panic_id: ExternalFunctionId,
 }
 // implement equality and hash based on id and  arcsort names, since arcsorts are not comparable
 
@@ -401,11 +531,37 @@ impl BaseValue for ResolvedFunction {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ResolvedFunctionId {
-    Lookup(egglog_bridge::TableAction),
-    Prim(ExternalFunctionId),
+    /// Wraps a constructor-table lookup. Only admissible in
+    /// write-capable contexts (`Write`/`Full`), where
+    /// `FunctionContainer::apply` mints a fresh eclass via
+    /// `lookup_or_insert`. In any read-only context (`Read`/`Pure`)
+    /// it triggers the pre-registered runtime panic — a no-mint
+    /// constructor would silently miss instead of producing the
+    /// eclass the user asked for, so the call is rejected outright.
+    Constructor(egglog_bridge::TableAction),
+    /// Wraps a `(function …)` lookup — any non-constructor function,
+    /// regardless of its `:merge` strategy. `FunctionContainer::apply`
+    /// allows this only in DB-read-capable contexts (`Read`/`Full`);
+    /// `Pure` and `Write` would be untracked seminaive reads.
+    Function(egglog_bridge::TableAction),
+    /// Wraps a primitive. Carries the unique exact-signature runtime
+    /// id found for each context at build time. At dispatch time
+    /// `FunctionContainer::apply` picks the id for the application
+    /// context — so the runtime selection is independent of the
+    /// build-site context, and an `unstable-fn` value may flow freely
+    /// from one context to another.
+    Primitive {
+        context_ids: EnumMap<crate::Context, Option<ExternalFunctionId>>,
+    },
 }
 
 // (unstable-app <function> [<arg1>, <arg2>, ...])
+//
+// Registered as a `PurePrim`; `FunctionContainer::apply` reads the
+// runtime context to dispatch. Distinct `FunctionSort`s produce
+// different signature keys, so `unstable-app` for `MathFn` stays a
+// separate overload from `unstable-app` for `i64Fun`.
+
 #[derive(Clone)]
 struct Apply {
     name: String,
@@ -421,29 +577,75 @@ impl Primitive for Apply {
         let mut sorts: Vec<ArcSort> = vec![self.function.clone()];
         sorts.extend(self.function.inputs.clone());
         sorts.push(self.function.output.clone());
-        SimpleTypeConstraint::new(self.name(), sorts, span.clone()).into_box()
+        SimpleTypeConstraint::new(&self.name, sorts, span.clone()).into_box()
     }
+}
 
-    fn apply(&self, exec_state: &mut ExecutionState, args: &[Value]) -> Option<Value> {
-        let (fc, args) = args.split_first().unwrap();
-        let fc = exec_state
+impl PurePrim for Apply {
+    fn apply<'a, 'db>(
+        &self,
+        mut state: crate::PureState<'a, 'db>,
+        args: &[Value],
+    ) -> Option<Value> {
+        let (fc_val, args) = args.split_first().unwrap();
+        let fc = state
             .container_values()
-            .get_val::<FunctionContainer>(*fc)
+            .get_val::<FunctionContainer>(*fc_val)
             .unwrap()
             .clone();
-        fc.apply(exec_state, args)
+        state.apply_function(&fc, args)
     }
 }
 
 impl FunctionContainer {
-    /// Call function (primitive or table) `name` with value args `args` and return the value.
-    ///
-    /// Public so that other primitive sorts (external or internal) have access.
-    pub fn apply(&self, exec_state: &mut ExecutionState, args: &[Value]) -> Option<Value> {
+    /// Apply the wrapped function. `state` is always a `PureState`
+    /// (the type every primitive's `apply` receives). The surrounding
+    /// context is stamped onto that state by the primitive wrapper, so
+    /// callers do not pass a second copy of the same context.
+    pub(crate) fn apply<'a, 'db>(
+        &self,
+        state: &mut crate::PureState<'a, 'db>,
+        args: &[Value],
+    ) -> Option<Value>
+    where
+        'db: 'a,
+    {
+        let ctx = state.ctx();
         let args: Vec<_> = self.1.iter().map(|(_, x)| x).chain(args).copied().collect();
+        let can_mint = matches!(ctx, crate::Context::Write | crate::Context::Full);
+        let can_read = matches!(ctx, crate::Context::Read | crate::Context::Full);
+        let panic_id = self.3;
+        // On capability mismatch, trigger the egglog runtime panic
+        // pre-registered at the `unstable-fn` build site (see
+        // `BackendRule::prim`). The panic writes to the egraph's
+        // panic side channel and triggers early stop, so `run_rules`
+        // surfaces the misuse as an `Err`.
+        let mismatch = |state: &mut crate::PureState<'a, 'db>| -> Option<Value> {
+            state.call_external_func(panic_id, &[])
+        };
         match &self.0 {
-            ResolvedFunctionId::Lookup(action) => action.lookup(exec_state, &args),
-            ResolvedFunctionId::Prim(prim) => exec_state.call_external_func(*prim, &args),
+            ResolvedFunctionId::Constructor(action) => {
+                if can_mint {
+                    action.lookup_or_insert(state.raw_exec_state(), &args)
+                } else {
+                    mismatch(state)
+                }
+            }
+            ResolvedFunctionId::Function(action) => {
+                if can_read {
+                    action.lookup(state.raw_exec_state(), &args)
+                } else {
+                    mismatch(state)
+                }
+            }
+            ResolvedFunctionId::Primitive { context_ids } => {
+                // Pick the runtime id whose context matches the
+                // application ctx.
+                match context_ids[ctx] {
+                    Some(id) => state.call_external_func(id, &args),
+                    None => mismatch(state),
+                }
+            }
         }
     }
 }

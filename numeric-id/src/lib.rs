@@ -22,6 +22,22 @@ pub trait NumericId: Copy + Clone + PartialEq + Eq + PartialOrd + Ord + Hash + S
     }
 }
 
+/// A [`NumericId`] whose in-memory representation may be accessed atomically.
+///
+/// # Safety
+///
+/// The ID must have the same size, byte representation, and set of valid bit
+/// patterns as both `Self::Rep` and `Self::Atomic`. (The atomic type may require
+/// stricter alignment; code creating an atomic view must check that separately.)
+/// It must therefore be sound to reinterpret a sufficiently aligned initialized
+/// slice of IDs as a slice of atomic integers, provided that atomic and
+/// non-atomic accesses do not overlap.
+pub unsafe trait AtomicNumericId: NumericId {}
+
+// SAFETY: `usize` and `AtomicUsize` have the same size, byte representation,
+// and valid bit patterns.
+unsafe impl AtomicNumericId for usize {}
+
 impl NumericId for usize {
     type Rep = usize;
     type Atomic = std::sync::atomic::AtomicUsize;
@@ -45,10 +61,23 @@ impl NumericId for usize {
 ///
 /// This mapping is _dense_: it stores a flat array indexed by `K::index()`,
 /// with no hashing. For sparse mappings, use a HashMap.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 pub struct DenseIdMap<K, V> {
     data: Vec<Option<V>>,
     _marker: PhantomData<K>,
+}
+
+impl<K, V: Clone> Clone for DenseIdMap<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            _marker: PhantomData,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.data.clone_from(&source.data);
+    }
 }
 
 impl<K: NumericId + Debug, V: Debug> Debug for DenseIdMap<K, V> {
@@ -100,9 +129,9 @@ impl<K: NumericId, V> DenseIdMap<K, V> {
     }
 
     /// Insert the given mapping into the table.
-    pub fn insert(&mut self, key: K, value: V) {
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.reserve_space(key);
-        self.data[key.index()] = Some(value);
+        self.data[key.index()].replace(value)
     }
 
     /// Get the key that would be returned by the next call to [`DenseIdMap::push`].
@@ -160,6 +189,10 @@ impl<K: NumericId, V> DenseIdMap<K, V> {
         &self.data
     }
 
+    pub fn raw_mut(&mut self) -> &mut [Option<V>] {
+        &mut self.data
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (K, &V)> {
         self.data
             .iter()
@@ -172,6 +205,14 @@ impl<K: NumericId, V> DenseIdMap<K, V> {
             .iter_mut()
             .enumerate()
             .filter_map(|(i, v)| Some((K::from_usize(i), v.as_mut()?)))
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn into_iter(self) -> impl Iterator<Item = (K, V)> {
+        self.data
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, v)| Some((K::from_usize(i), v?)))
     }
 
     /// Reserve space up to the given key in the table.
@@ -189,23 +230,23 @@ impl<K: NumericId, V> DenseIdMap<K, V> {
             .enumerate()
             .filter_map(|(i, v)| Some((K::from_usize(i), v?)))
     }
-}
 
-impl<K: NumericId, V: Send + Sync> DenseIdMap<K, V> {
-    /// Get a parallel iterator over the entries in the table.
-    pub fn par_iter(&self) -> impl ParallelIterator<Item = (K, &V)> {
-        self.data
-            .par_iter()
-            .enumerate()
-            .filter_map(|(i, v)| Some((K::from_usize(i), v.as_ref()?)))
+    pub fn retain(&mut self, mut f: impl FnMut(K, &V) -> bool) {
+        for (i, v) in self.data.iter_mut().enumerate() {
+            if let Some(inner) = v
+                && !f(K::from_usize(i), inner)
+            {
+                *v = None;
+            }
+        }
     }
 
-    /// Get a parallel iterator over mutable references to the entries in the table.
-    pub fn par_iter_mut(&mut self) -> impl ParallelIterator<Item = (K, &mut V)> {
-        self.data
-            .par_iter_mut()
-            .enumerate()
-            .filter_map(|(i, v)| Some((K::from_usize(i), v.as_mut()?)))
+    pub fn len(&self) -> usize {
+        self.data.iter().filter(|v| v.is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.iter().all(|v| v.is_none())
     }
 }
 
@@ -226,6 +267,16 @@ impl<K: NumericId, V> ops::IndexMut<K> for DenseIdMap<K, V> {
 impl<K: NumericId, V: Default> DenseIdMap<K, V> {
     pub fn get_or_default(&mut self, key: K) -> &mut V {
         self.get_or_insert(key, V::default)
+    }
+}
+
+impl<K: NumericId, V: Clone> FromIterator<(K, V)> for DenseIdMap<K, V> {
+    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
+        let mut res = DenseIdMap::new();
+        for (k, v) in iter {
+            res.insert(k, v);
+        }
+        res
     }
 }
 
@@ -263,6 +314,10 @@ impl<K, V: Clone> Clone for IdVec<K, V> {
             _marker: std::marker::PhantomData,
         }
     }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.data.clone_from(&source.data);
+    }
 }
 
 /// Like a [`DenseIdMap`], but supports freeing (and reusing) slots.
@@ -298,7 +353,7 @@ impl<K: NumericId, V> DenseIdMapWithReuse<K, V> {
     /// want to use [`DenseIdMapWithReuse::push`] instead, unless you need to use
     /// the key to build the value, in which case you can
     /// use [`DenseIdMapWithReuse::reserve_slot`] to get the key for this method.
-    pub fn insert(&mut self, key: K, value: V) {
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.data.insert(key, value)
     }
 
@@ -379,15 +434,9 @@ impl<K: NumericId, V> IdVec<K, V> {
     pub fn get(&self, key: K) -> Option<&V> {
         self.data.get(key.index())
     }
-}
 
-impl<K: NumericId, V: Send + Sync> IdVec<K, V> {
-    pub fn par_iter_mut(&mut self) -> impl IndexedParallelIterator<Item = (K, &mut V)> {
-        self.data
-            .par_iter_mut()
-            .with_max_len(1)
-            .enumerate()
-            .map(|(i, v)| (K::from_usize(i), v))
+    pub fn as_mut_slice(&mut self) -> &mut [V] {
+        &mut self.data
     }
 }
 
@@ -404,10 +453,6 @@ impl<K: NumericId, V> ops::IndexMut<K> for IdVec<K, V> {
         &mut self.data[key.index()]
     }
 }
-
-use rayon::iter::{
-    IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator,
-};
 
 #[macro_export]
 #[doc(hidden)]
@@ -431,9 +476,12 @@ macro_rules! atomic_of {
 
 #[macro_export]
 macro_rules! define_id {
-    ($v:vis $name:ident, $repr:tt) => { define_id!($v, $name, $repr, ""); };
-    ($v:vis $name:ident, $repr:tt, $doc:tt) => {
+    ($v:vis $name:ident, $repr:tt) => { define_id!($v $name, $repr, "", pretty ""); };
+    ($v:vis $name:ident, $repr:tt, $doc:tt) => { define_id!($v $name, $repr, $doc, pretty ""); };
+    ($v:vis $name:ident, $repr:tt, pretty $pretty_name:expr) => { define_id!($v $name, $repr, "", pretty $pretty_name); };
+    ($v:vis $name:ident, $repr:tt, $doc:tt, pretty $pretty_name:tt) => {
         #[derive(Copy, Clone)]
+        #[repr(transparent)]
         #[doc = $doc]
         $v struct $name {
             rep: $repr,
@@ -502,9 +550,18 @@ macro_rules! define_id {
             }
         }
 
+        // SAFETY: this ID is `repr(transparent)` over its integer
+        // representation, and `Atomic` is the corresponding atomic integer.
+        unsafe impl $crate::AtomicNumericId for $name {}
+
         impl std::fmt::Debug for $name {
             fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
-                write!(fmt, "{}({:?})", stringify!($name), self.rep)
+                let name = if $pretty_name.is_empty() {
+                    stringify!($name).to_string()
+                } else {
+                    $pretty_name.to_string()
+                };
+                write!(fmt, "{}({:?})", name, self.rep)
             }
         }
     };

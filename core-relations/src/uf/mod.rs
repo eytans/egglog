@@ -8,19 +8,19 @@ use std::{
 
 use crate::numeric_id::{DenseIdMap, NumericId};
 use crossbeam_queue::SegQueue;
-use indexmap::IndexMap;
-use petgraph::{Direction, Graph, algo::dijkstra, graph::NodeIndex, visit::EdgeRef};
+use smallvec::SmallVec;
 
 use crate::{
     TableChange, TaggedRowBuffer,
     action::ExecutionState,
-    common::{HashMap, IndexSet, Value},
+    common::{HashMap, Value},
     offsets::{OffsetRange, RowId, Subset, SubsetRef},
+    parallel,
     pool::with_pool_set,
     row_buffer::RowBuffer,
     table_spec::{
         ColumnId, Constraint, Generation, MutationBuffer, Offset, Rebuilder, Row, Table, TableSpec,
-        TableVersion, WrappedTableRef,
+        TableVersion, ValueRebuilder, WrappedTableRef,
     },
 };
 
@@ -28,6 +28,27 @@ use crate::{
 mod tests;
 
 type UnionFind = crate::union_find::UnionFind<Value>;
+
+/// Batches and timestamp groups of this size or smaller stay serial.
+const PARALLEL_UNION_THRESHOLD_ROWS: usize = 16 * 1024;
+/// Default task size for runs with enough rows to keep all workers busy.
+const PARALLEL_UNION_CHUNK_ROWS: usize = 16 * 1024;
+/// Finer task size for runs with fewer than 16K rows per worker.
+const SMALL_PARALLEL_UNION_CHUNK_ROWS: usize = 2 * 1024;
+
+#[derive(Clone, Copy)]
+struct UnionChunk {
+    buffer: usize,
+    start: usize,
+    end: usize,
+}
+
+struct TimestampGroup {
+    timestamp: Value,
+    chunks: std::ops::Range<usize>,
+    rows: usize,
+    max_value: Value,
+}
 
 /// A special table backed by a union-find used to efficiently implement
 /// egglog-style canonicaliztion.
@@ -66,12 +87,16 @@ struct Canonicalizer<'a> {
     table: &'a DisplacedTable,
 }
 
+impl ValueRebuilder for Canonicalizer<'_> {
+    fn rebuild_val(&self, val: Value) -> Value {
+        self.table.uf.find_naive(val)
+    }
+    // `rebuild_slice` uses the default (per-value `rebuild_val`).
+}
+
 impl Rebuilder for Canonicalizer<'_> {
     fn hint_col(&self) -> Option<ColumnId> {
         Some(ColumnId::new(0))
-    }
-    fn rebuild_val(&self, val: Value) -> Value {
-        self.table.uf.find_naive(val)
     }
     fn rebuild_buf(
         &self,
@@ -86,7 +111,6 @@ impl Rebuilder for Canonicalizer<'_> {
         }
         assert!(end.index() <= buf.len());
         let mut cur = start;
-        let mut scratch = with_pool_set(|ps| ps.get::<Vec<Value>>());
         // SAFETY: `cur` is always in-bounds, guaranteed by the above assertion.
         // Special-case small columns: this gives us a modest speedup on rebuilding-heavy
         // workloads.
@@ -97,10 +121,7 @@ impl Rebuilder for Canonicalizer<'_> {
                     let to_canon = row[c.index()];
                     let canon = self.table.uf.find_naive(to_canon);
                     if canon != to_canon {
-                        scratch.extend_from_slice(row);
-                        scratch[c.index()] = canon;
-                        out.add_row(cur, &scratch);
-                        scratch.clear();
+                        out.add_row_with(cur, row, |dst| dst[c.index()] = canon);
                     }
                     cur = cur.inc();
                 }
@@ -113,11 +134,10 @@ impl Rebuilder for Canonicalizer<'_> {
                     let ca1 = self.table.uf.find_naive(v1);
                     let ca2 = self.table.uf.find_naive(v2);
                     if ca1 != v1 || ca2 != v2 {
-                        scratch.extend_from_slice(row);
-                        scratch[c1.index()] = ca1;
-                        scratch[c2.index()] = ca2;
-                        out.add_row(cur, &scratch);
-                        scratch.clear();
+                        out.add_row_with(cur, row, |dst| {
+                            dst[c1.index()] = ca1;
+                            dst[c2.index()] = ca2;
+                        });
                     }
                     cur = cur.inc();
                 }
@@ -132,30 +152,34 @@ impl Rebuilder for Canonicalizer<'_> {
                     let ca2 = self.table.uf.find_naive(v2);
                     let ca3 = self.table.uf.find_naive(v3);
                     if ca1 != v1 || ca2 != v2 || ca3 != v3 {
-                        scratch.extend_from_slice(row);
-                        scratch[c1.index()] = ca1;
-                        scratch[c2.index()] = ca2;
-                        scratch[c3.index()] = ca3;
-                        out.add_row(cur, &scratch);
-                        scratch.clear();
+                        out.add_row_with(cur, row, |dst| {
+                            dst[c1.index()] = ca1;
+                            dst[c2.index()] = ca2;
+                            dst[c3.index()] = ca3;
+                        });
                     }
                     cur = cur.inc();
                 }
             }
             cs => {
+                let mut canons: SmallVec<[Value; 8]> = SmallVec::with_capacity(cs.len());
                 while cur < end {
-                    scratch.extend_from_slice(unsafe { buf.get_row_unchecked(cur) });
+                    let row = unsafe { buf.get_row_unchecked(cur) };
+                    canons.clear();
                     let mut changed = false;
                     for c in cs {
-                        let to_canon = scratch[c.index()];
+                        let to_canon = row[c.index()];
                         let canon = self.table.uf.find_naive(to_canon);
-                        scratch[c.index()] = canon;
                         changed |= canon != to_canon;
+                        canons.push(canon);
                     }
                     if changed {
-                        out.add_row(cur, &scratch);
+                        out.add_row_with(cur, row, |dst| {
+                            for (c, canon) in cs.iter().zip(canons.iter()) {
+                                dst[c.index()] = *canon;
+                            }
+                        });
                     }
-                    scratch.clear();
                     cur = cur.inc();
                 }
             }
@@ -185,15 +209,6 @@ impl Rebuilder for Canonicalizer<'_> {
                 out.set_stale(i);
             }
         }
-    }
-    fn rebuild_slice(&self, vals: &mut [Value]) -> bool {
-        let mut changed = false;
-        for val in vals {
-            let canon = self.table.uf.find_naive(*val);
-            changed |= canon != *val;
-            *val = canon;
-        }
-        changed
     }
 }
 
@@ -274,7 +289,6 @@ impl Table for DisplacedTable {
             n_keys: 1,
             n_vals: 2,
             uncacheable_columns,
-            allows_delete: false,
         }
     }
 
@@ -446,22 +460,96 @@ impl Table for DisplacedTable {
     }
 
     fn merge(&mut self, _: &mut ExecutionState) -> TableChange {
-        while let Some(rowbuf) = self.buffered_writes.pop() {
-            for row in rowbuf.iter() {
-                self.changed |= self.insert_impl(row).is_some();
+        if parallel::current_num_threads() < 2 {
+            while let Some(rowbuf) = self.buffered_writes.pop() {
+                for row in rowbuf.iter() {
+                    self.changed |= self.insert_impl(row).is_some();
+                }
+            }
+            return self.take_change();
+        }
+
+        let mut buffers = Vec::new();
+        let mut total_rows = 0;
+        while let Some(buffer) = self.buffered_writes.pop() {
+            total_rows += buffer.len();
+            buffers.push(buffer);
+        }
+        if total_rows <= PARALLEL_UNION_THRESHOLD_ROWS {
+            for buffer in &buffers {
+                for row in buffer.iter() {
+                    self.changed |= self.insert_impl(row).is_some();
+                }
+            }
+            return self.take_change();
+        }
+
+        let (chunks, groups) = Self::union_work(&buffers);
+        // Timestamps are semantic barriers: a value must be recorded at the
+        // first timestamp at which it ceases to be canonical. Union order
+        // within one timestamp is intentionally unconstrained, but a later
+        // timestamp cannot race an earlier one.
+        for group in groups {
+            if group.rows <= PARALLEL_UNION_THRESHOLD_ROWS {
+                for chunk in &chunks[group.chunks] {
+                    for row_index in chunk.start..chunk.end {
+                        let row = buffers[chunk.buffer].get_row(RowId::from_usize(row_index));
+                        self.changed |= self.insert_impl(row).is_some();
+                    }
+                }
+                continue;
+            }
+
+            let successes = self.uf.with_atomic_access(group.max_value, |uf| {
+                if !parallel::enabled_for_len(group.chunks.len()) {
+                    let mut children = Vec::with_capacity(group.rows);
+                    for chunk in &chunks[group.chunks.clone()] {
+                        for row_index in chunk.start..chunk.end {
+                            let row = buffers[chunk.buffer].get_row(RowId::from_usize(row_index));
+                            let (parent, child) = uf.union(row[0], row[1]);
+                            if parent != child {
+                                children.push(child);
+                            }
+                        }
+                    }
+                    vec![children]
+                } else {
+                    parallel::map(&chunks[group.chunks.clone()], |_, chunk| {
+                        let mut children = Vec::with_capacity(chunk.end - chunk.start);
+                        for row_index in chunk.start..chunk.end {
+                            let row = buffers[chunk.buffer].get_row(RowId::from_usize(row_index));
+                            let (parent, child) = uf.union(row[0], row[1]);
+                            if parent != child {
+                                children.push(child);
+                            }
+                        }
+                        children
+                    })
+                }
+            });
+
+            let added = successes.iter().map(Vec::len).sum();
+            self.displaced.reserve(added);
+            self.lookup_table.reserve(added);
+            // A successful CAS links a root to a smaller root. It can never
+            // become a root again, so each returned child is globally unique
+            // and may be published once without deduplication. Publication
+            // stays serial because the backing Vec and HashMap are serial.
+            for child in successes.into_iter().flatten() {
+                self.publish_displaced(child, group.timestamp);
+                self.changed = true;
             }
         }
-        let changed = mem::take(&mut self.changed);
-        // UF table rows can be updated "in place", we count both added and removed as changed in
-        // this case.
-        TableChange {
-            added: changed,
-            removed: changed,
-        }
+        self.take_change()
     }
 }
 
 impl DisplacedTable {
+    fn take_change(&mut self) -> TableChange {
+        let changed = mem::take(&mut self.changed);
+        TableChange { added: changed }
+    }
+
     pub fn underlying_uf(&self) -> &UnionFind {
         &self.uf
     }
@@ -498,7 +586,11 @@ impl DisplacedTable {
         // Compress paths somewhat, given that we perform naive finds everywhere else.
         let _ = self.uf.find(parent);
         let _ = self.uf.find(child);
-        let ts = row[2];
+        self.publish_displaced(child, row[2]);
+        Some((parent, child))
+    }
+
+    fn publish_displaced(&mut self, child: Value, ts: Value) {
         if let Some((_, highest)) = self.displaced.last() {
             assert!(
                 *highest <= ts,
@@ -508,365 +600,96 @@ impl DisplacedTable {
         let next = RowId::from_usize(self.displaced.len());
         self.displaced.push((child, ts));
         self.lookup_table.insert(child, next);
-        Some((parent, child))
-    }
-}
-
-/// A variant of `DisplacedTable` that also stores "provenance" information that
-/// can be used to generate proofs of equality.
-///
-/// This table expects a fourth "proof" column, though the values it hands back
-/// _are not_ the proofs that come in and generally should not be used directly.
-/// To generate a proof that two values are equal, this table exports a separate
-/// `get_proof` method.
-#[derive(Clone, Default)]
-pub struct DisplacedTableWithProvenance {
-    base: DisplacedTable,
-    /// Added context for a given "displaced" row. We use this to store "proofs
-    /// that x = y".
-    ///
-    /// N.B. We currently only use the first proof that we find. The remaining
-    /// proofs are used for debugging. With some further refactoring we should
-    /// be able to remove this field entirely, as complete proof information is
-    /// now available through `proof_graph`.
-    context: HashMap<(Value, Value), IndexSet<Value>>,
-    proof_graph: Graph<Value, ProofEdge>,
-    node_map: HashMap<Value, NodeIndex>,
-    /// The value that was displaced, the value _immediately_ displacing it.
-    /// NB: this is different from the 'displaced' table in 'base', which holds
-    /// a timestamp.
-    displaced: Vec<(Value, Value)>,
-    buffered_writes: Arc<SegQueue<RowBuffer>>,
-}
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct ProofEdge {
-    reason: ProofReason,
-    ts: Value,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProofStep {
-    pub lhs: Value,
-    pub rhs: Value,
-    pub reason: ProofReason,
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum ProofReason {
-    Forward(Value),
-    Backward(Value),
-}
-
-impl DisplacedTableWithProvenance {
-    fn expand(&self, row: RowId) -> [Value; 4] {
-        let [v1, v2, v3] = self.base.expand(row);
-        let (child, parent) = self.displaced[row.index()];
-        debug_assert_eq!(child, v1);
-        let proof = *self.context[&(child, parent)].get_index(0).unwrap();
-        [v1, v2, v3, proof]
     }
 
-    fn eval(&self, constraint: &Constraint, row: RowId) -> bool {
-        eval_constraint(&self.expand(row), constraint)
-    }
+    fn union_work(buffers: &[RowBuffer]) -> (Vec<UnionChunk>, Vec<TimestampGroup>) {
+        let mut chunks = Vec::new();
+        let mut groups = Vec::<TimestampGroup>::new();
 
-    /// Return the timestamp when `l` and `r` became equal.
-    ///
-    /// This is used to filter possible paths in the proof graph. The algorithm
-    /// we use here is a variant of the classic algorithm in "Proof-Producing
-    /// Congruence Closure" by Nieuwenhuis and Oliveras for reconstructing a
-    /// proof.
-    fn timestamp_when_equal(&self, l: Value, r: Value) -> Option<u32> {
-        if l == r {
-            return Some(0);
-        }
-        let mut l_proofs = IndexMap::new();
-        let mut r_proofs = IndexMap::new();
-        if self.base.uf.find_naive(l) != self.base.uf.find_naive(r) {
-            // The two values aren't equal.
-            return None;
-        }
-        let canon = self.base.uf.find_naive(l);
-
-        // General case: collect individual equality proofs that point from `l`
-        // (sim. `r`) and move towards canon. We stop early and don't always go
-        // to `canon`. To see why consider the following sequences of unions.
-        // For simplicity, we'll assume that the "leader" (or new canonical id)
-        // is always the second argument to `union`.
-        // * left:  A: union(0,2), B: union(2,4), C: union(4,6)
-        // * right: D: union(1,3), E: union(3,5), F: union(5,4), C: union(4,6)
-        // Where `l` `r` are 0 and 1, and their canonical value is `6`.
-        // A simple approach here would be to simply glue the proofs that `l=6`
-        // and `r=6` together, something like:
-        //
-        //    [A;B;C;rev(C);rev(F);rev(E);rev(D)]
-        //
-        // The code below avoids the redundant common suffix (i.e. `C;rev(C)`)
-        // and just uses A,B,D,E, and F.
-        //
-        // In addition to allowing us to generate smaller proofs, this sort of
-        // algorithm also ensures that we are returning the first proof of `l =
-        // r` that we learned about, which is important for avoiding cycles when
-        // reconstructing a proof.
-
-        // General case: create a proof  that l = canon, then compose it with
-        // the proof that r = canon, reversed.
-        for (mut cur, steps) in [(l, &mut l_proofs), (r, &mut r_proofs)] {
-            while cur != canon {
-                // Find where cur became non-canonical.
-                let row = *self.base.lookup_table.get(&cur).unwrap();
-                let (_, ts) = self.base.displaced[row.index()];
-                let (child, parent) = self.displaced[row.index()];
-                debug_assert_eq!(child, cur);
-                steps.insert(parent, ts);
-                cur = parent;
-            }
-        }
-
-        let mut l_end = None;
-        let mut r_start = None;
-
-        if let Some(i) = r_proofs.get_index_of(&l) {
-            r_start = Some(i);
-        } else {
-            for (i, (next_id, _)) in l_proofs.iter().enumerate() {
-                if *next_id == r {
-                    l_end = Some(i);
-                    break;
+        for (buffer_index, buffer) in buffers.iter().enumerate() {
+            assert_eq!(
+                buffer.arity(),
+                3,
+                "attempt to insert a row with the wrong arity"
+            );
+            let mut run_start = 0;
+            let mut run_timestamp = None;
+            let mut run_max = None;
+            for (row_index, row) in buffer.iter().enumerate() {
+                let timestamp = row[2];
+                if run_timestamp.is_some_and(|current| current != timestamp) {
+                    Self::push_union_run(
+                        &mut chunks,
+                        &mut groups,
+                        buffer_index,
+                        run_start,
+                        row_index,
+                        run_timestamp.unwrap(),
+                        run_max.unwrap(),
+                    );
+                    run_start = row_index;
+                    run_max = None;
                 }
-                if let Some(j) = r_proofs.get_index_of(next_id) {
-                    l_end = Some(i);
-                    r_start = Some(j);
-                    break;
-                }
+                run_timestamp = Some(timestamp);
+                let row_max = row[0].max(row[1]);
+                run_max = Some(run_max.map_or(row_max, |current: Value| current.max(row_max)));
+            }
+            if let Some(timestamp) = run_timestamp {
+                Self::push_union_run(
+                    &mut chunks,
+                    &mut groups,
+                    buffer_index,
+                    run_start,
+                    buffer.len(),
+                    timestamp,
+                    run_max.unwrap(),
+                );
             }
         }
-        match (l_end, r_start) {
-            (None, Some(start)) => r_proofs.as_slice()[..=start]
-                .iter()
-                .map(|(_, ts)| ts.rep())
-                .max(),
-            (Some(end), None) => l_proofs.as_slice()[..=end]
-                .iter()
-                .map(|(_, ts)| ts.rep())
-                .max(),
-            (Some(end), Some(start)) => l_proofs.as_slice()[..=end]
-                .iter()
-                .map(|(_, ts)| ts.rep())
-                .chain(r_proofs.as_slice()[..=start].iter().map(|(_, ts)| ts.rep()))
-                .max(),
-            (None, None) => {
-                panic!(
-                    "did not find common id, despite the values being equivalent {l:?} / {r:?}, l_proofs={l_proofs:?}, r_proofs={r_proofs:?}"
-                )
-            }
-        }
+        (chunks, groups)
     }
 
-    /// A simple proof generation algorithm that searches for the shortest path
-    /// in the proof graph between `l` and `r`.
-    ///
-    /// The path in the graph is restricted to the timestamps at or before `l`
-    /// and `r` first became equal. This is to avoid cycles during proof
-    /// reconstruction.
-    pub fn get_proof(&self, l: Value, r: Value) -> Option<Vec<ProofStep>> {
-        let ts = self.timestamp_when_equal(l, r)?;
-        let start = self.node_map[&l];
-        let goal = self.node_map[&r];
-        let costs = dijkstra(&self.proof_graph, self.node_map[&l], Some(goal), |edge| {
-            if edge.weight().ts.rep() > ts {
-                // avoid edges added after the two became equal.
-                f64::INFINITY
-            } else {
-                1.0f64
+    fn push_union_run(
+        chunks: &mut Vec<UnionChunk>,
+        groups: &mut Vec<TimestampGroup>,
+        buffer: usize,
+        start: usize,
+        end: usize,
+        timestamp: Value,
+        max_value: Value,
+    ) {
+        let group = match groups.last_mut() {
+            Some(group) if group.timestamp == timestamp => group,
+            _ => {
+                let start = chunks.len();
+                groups.push(TimestampGroup {
+                    timestamp,
+                    chunks: start..start,
+                    rows: 0,
+                    max_value,
+                });
+                groups.last_mut().unwrap()
             }
-        });
-        // Reconstruct the proof steps from the cost map returned from petgraph.
-        // Start at the end and then work backwards along the shortest path.
-        let mut path = Vec::new();
-        let mut cur = goal;
-        while cur != start {
-            let (_, step, next) = self
-                .proof_graph
-                .edges_directed(cur, Direction::Incoming)
-                .filter_map(|edge| {
-                    let source = edge.source();
-                    let cost = costs.get(&source)?;
-                    let step = ProofStep {
-                        lhs: *self.proof_graph.node_weight(source).unwrap(),
-                        rhs: *self.proof_graph.node_weight(edge.target()).unwrap(),
-                        reason: edge.weight().reason,
-                    };
-                    Some((cost, step, source))
-                })
-                .fold(None, |acc, cur| {
-                    // Manually implement 'min' because we are using f64 for costs.
-                    // We should probably switch these edge costs over to NotNan
-                    // or a custom type.
-                    let Some(acc) = acc else {
-                        return Some(cur);
-                    };
-                    Some(if acc.0 > cur.0 { cur } else { acc })
-                })
-                .unwrap();
-            path.push(step);
-            cur = next;
-        }
-        path.reverse();
-        Some(path)
-    }
-    fn get_or_create_node(&mut self, val: Value) -> NodeIndex {
-        *self
-            .node_map
-            .entry(val)
-            .or_insert_with(|| self.proof_graph.add_node(val))
-    }
-
-    fn insert_impl(&mut self, row: &[Value]) {
-        let [a, b, ts, reason] = row else {
-            panic!("attempt to insert a row with the wrong arity ({row:?})");
         };
-        match self.base.insert_impl(&[*a, *b, *ts]) {
-            Some((parent, child)) => {
-                self.displaced.push((child, parent));
-                self.context
-                    .entry((child, parent))
-                    .or_default()
-                    .insert(*reason);
-                self.base.changed = true;
-
-                let a_node = self.get_or_create_node(*a);
-                let b_node = self.get_or_create_node(*b);
-                self.proof_graph.add_edge(
-                    a_node,
-                    b_node,
-                    ProofEdge {
-                        reason: ProofReason::Forward(*reason),
-                        ts: *ts,
-                    },
-                );
-                self.proof_graph.add_edge(
-                    b_node,
-                    a_node,
-                    ProofEdge {
-                        reason: ProofReason::Backward(*reason),
-                        ts: *ts,
-                    },
-                );
-            }
-            None => {
-                self.context.entry((*a, *b)).or_default().insert(*reason);
-                // We don't register a change, even if we learned a new proof.
-                // We may want to change this behavior in order to search for
-                // smaller proofs.
-            }
+        // Subdivide modest runs so more workers can participate. Larger runs
+        // keep coarse chunks to amortize scheduling overhead. The serial
+        // admission threshold is independent of this task-size choice.
+        let chunk_rows =
+            if end - start < PARALLEL_UNION_CHUNK_ROWS * parallel::current_num_threads() {
+                SMALL_PARALLEL_UNION_CHUNK_ROWS
+            } else {
+                PARALLEL_UNION_CHUNK_ROWS
+            };
+        for start in (start..end).step_by(chunk_rows) {
+            chunks.push(UnionChunk {
+                buffer,
+                start,
+                end: (start + chunk_rows).min(end),
+            });
         }
-    }
-}
-
-impl Table for DisplacedTableWithProvenance {
-    fn refine_one(&self, mut subset: Subset, c: &Constraint) -> Subset {
-        subset.retain(|row| self.eval(c, row));
-        subset
-    }
-    fn scan_generic_bounded(
-        &self,
-        subset: SubsetRef,
-        start: Offset,
-        n: usize,
-        cs: &[Constraint],
-        mut f: impl FnMut(RowId, &[Value]),
-    ) -> Option<Offset>
-    where
-        Self: Sized,
-    {
-        if cs.is_empty() {
-            let start = start.index();
-            subset
-                .iter_bounded(start, start + n, |row| {
-                    f(row, self.expand(row).as_slice());
-                })
-                .map(Offset::from_usize)
-        } else {
-            let start = start.index();
-            subset
-                .iter_bounded(start, start + n, |row| {
-                    if cs.iter().all(|c| self.eval(c, row)) {
-                        f(row, self.expand(row).as_slice());
-                    }
-                })
-                .map(Offset::from_usize)
-        }
-    }
-
-    fn spec(&self) -> TableSpec {
-        TableSpec {
-            n_vals: 3,
-            ..self.base.spec()
-        }
-    }
-
-    fn merge(&mut self, exec_state: &mut ExecutionState) -> TableChange {
-        while let Some(rowbuf) = self.buffered_writes.pop() {
-            for row in rowbuf.iter() {
-                self.insert_impl(row);
-            }
-        }
-
-        self.base.merge(exec_state)
-    }
-
-    fn get_row(&self, key: &[Value]) -> Option<Row> {
-        let mut inner = self.base.get_row(key)?;
-        let (child, parent) = self.displaced[inner.id.index()];
-        debug_assert_eq!(child, inner.vals[0]);
-        let proof = *self.context[&(child, parent)].get_index(0).unwrap();
-        inner.vals.push(proof);
-        Some(inner)
-    }
-
-    fn get_row_column(&self, key: &[Value], col: ColumnId) -> Option<Value> {
-        if col == ColumnId::new(3) {
-            let row = *self.base.lookup_table.get(&key[0])?;
-            Some(self.expand(row)[3])
-        } else {
-            self.base.get_row_column(key, col)
-        }
-    }
-
-    fn new_buffer(&self) -> Box<dyn MutationBuffer> {
-        Box::new(UfBuffer {
-            to_insert: ManuallyDrop::new(RowBuffer::new(4)),
-            buffered_writes: Arc::downgrade(&self.buffered_writes),
-        })
-    }
-
-    // Many of these methods just delgate to `base`:
-
-    fn dyn_clone(&self) -> Box<dyn Table> {
-        Box::new(self.clone())
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn clear(&mut self) {
-        self.base.clear()
-    }
-    fn all(&self) -> Subset {
-        self.base.all()
-    }
-    fn len(&self) -> usize {
-        self.base.len()
-    }
-    fn updates_since(&self, offset: Offset) -> Subset {
-        self.base.updates_since(offset)
-    }
-    fn version(&self) -> TableVersion {
-        self.base.version()
-    }
-    fn fast_subset(&self, c: &Constraint) -> Option<Subset> {
-        self.base.fast_subset(c)
+        group.chunks.end = chunks.len();
+        group.rows += end - start;
+        group.max_value = group.max_value.max(max_value);
     }
 }
 

@@ -1,8 +1,5 @@
 use crate::{
-    core::{
-        Atom, CoreAction, CoreRule, GenericCoreActions, GenericCoreRule, HeadOrEq, Query,
-        StringOrEq,
-    },
+    core::{Atom, CoreAction, GenericCoreActions, GenericCoreRule, HeadOrEq, Query, StringOrEq},
     *,
 };
 use std::{cmp, rc::Rc};
@@ -105,7 +102,7 @@ where
 /// Creates an implication constraint that activates when all watch variables are assigned.
 /// The constraint function is called with the values of the watch variables to generate the actual constraint.
 pub fn implies<Var, Value>(
-    name: String,
+    out: ResolvedAtomTerm,
     watch_vars: Vec<Var>,
     constraint: DelayedConstraintFn<Var, Value>,
 ) -> Box<dyn Constraint<Var, Value>>
@@ -114,7 +111,7 @@ where
     Value: Clone + Debug + 'static,
 {
     Box::new(Implies {
-        name,
+        out,
         watch_vars,
         constraint: DelayedConstraint::Delayed(constraint),
     })
@@ -130,7 +127,7 @@ enum DelayedConstraint<Var, Value> {
 
 #[derive(Clone)]
 struct Implies<Var, Value> {
-    name: String,
+    out: ResolvedAtomTerm,
     watch_vars: Vec<Var>,
     constraint: DelayedConstraint<Var, Value>,
 }
@@ -170,10 +167,10 @@ where
         let vars: String = self
             .watch_vars
             .iter()
-            .map(|v| format!("{:?}", v))
+            .map(|v| format!("{v:?}"))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{} => {}({})", vars, self.name, vars)
+        format!("{} => {:?}({})", vars, self.out, vars)
     }
 }
 
@@ -487,7 +484,7 @@ impl<Var, Value> Default for Problem<Var, Value> {
 /// This is the result of constraint solving.
 /// Uses an immutable HashMap for efficient cloning during constraint solving.
 #[derive(Clone)]
-pub struct Assignment<Var, Value>(pub HashMap<Var, Value>);
+pub struct Assignment<Var, Value>(pub HashMap<Var, Value, crate::util::BuildHasher>);
 
 impl<Var, Value> Assignment<Var, Value>
 where
@@ -510,23 +507,24 @@ impl Assignment<AtomTerm, ArcSort> {
         &self,
         expr: &GenericExpr<CorrespondingVar<String, String>, String>,
         typeinfo: &TypeInfo,
-    ) -> ResolvedExpr {
+        ctx: crate::Context,
+    ) -> Result<ResolvedExpr, TypeError> {
         match &expr {
-            GenericExpr::Lit(span, literal) => ResolvedExpr::Lit(span.clone(), literal.clone()),
+            GenericExpr::Lit(span, literal) => Ok(ResolvedExpr::Lit(span.clone(), literal.clone())),
             GenericExpr::Var(span, var) => {
                 let global_sort = typeinfo.get_global_sort(var);
                 let ty = global_sort
                     // Span is ignored when looking up atom_terms
                     .or_else(|| self.get(&AtomTerm::Var(Span::Panic, var.clone())))
                     .expect("All variables should be assigned before annotation");
-                ResolvedExpr::Var(
+                Ok(ResolvedExpr::Var(
                     span.clone(),
                     ResolvedVar {
                         name: var.clone(),
                         sort: ty.clone(),
                         is_global_ref: global_sort.is_some(),
                     },
-                )
+                ))
             }
             GenericExpr::Call(
                 span,
@@ -537,10 +535,10 @@ impl Assignment<AtomTerm, ArcSort> {
                 args,
             ) => {
                 // get the resolved call using resolve_rule
-                let args: Vec<_> = args
+                let args: Vec<ResolvedExpr> = args
                     .iter()
-                    .map(|arg| self.annotate_expr(arg, typeinfo))
-                    .collect();
+                    .map(|arg| self.annotate_expr(arg, typeinfo, ctx))
+                    .collect::<Result<_, _>>()?;
                 let types: Vec<_> = args
                     .iter()
                     .map(|arg| arg.output_type())
@@ -550,8 +548,9 @@ impl Assignment<AtomTerm, ArcSort> {
                             .clone(),
                     ))
                     .collect();
-                let resolved_call = ResolvedCall::from_resolution(head, &types, typeinfo);
-                GenericExpr::Call(span.clone(), resolved_call, args)
+                let resolved_call =
+                    ResolvedCall::from_resolution(head, &types, typeinfo, ctx, span)?;
+                Ok(GenericExpr::Call(span.clone(), resolved_call, args))
             }
         }
     }
@@ -560,14 +559,17 @@ impl Assignment<AtomTerm, ArcSort> {
         &self,
         facts: &GenericFact<CorrespondingVar<String, String>, String>,
         typeinfo: &TypeInfo,
-    ) -> ResolvedFact {
+        ctx: crate::Context,
+    ) -> Result<ResolvedFact, TypeError> {
         match facts {
-            GenericFact::Eq(span, e1, e2) => ResolvedFact::Eq(
+            GenericFact::Eq(span, e1, e2) => Ok(ResolvedFact::Eq(
                 span.clone(),
-                self.annotate_expr(e1, typeinfo),
-                self.annotate_expr(e2, typeinfo),
-            ),
-            GenericFact::Fact(expr) => ResolvedFact::Fact(self.annotate_expr(expr, typeinfo)),
+                self.annotate_expr(e1, typeinfo, ctx)?,
+                self.annotate_expr(e2, typeinfo, ctx)?,
+            )),
+            GenericFact::Fact(expr) => {
+                Ok(ResolvedFact::Fact(self.annotate_expr(expr, typeinfo, ctx)?))
+            }
         }
     }
 
@@ -575,10 +577,11 @@ impl Assignment<AtomTerm, ArcSort> {
         &self,
         mapped_facts: &[GenericFact<CorrespondingVar<String, String>, String>],
         typeinfo: &TypeInfo,
-    ) -> Vec<ResolvedFact> {
+        ctx: crate::Context,
+    ) -> Result<Vec<ResolvedFact>, TypeError> {
         mapped_facts
             .iter()
-            .map(|fact| self.annotate_fact(fact, typeinfo))
+            .map(|fact| self.annotate_fact(fact, typeinfo, ctx))
             .collect()
     }
 
@@ -586,6 +589,7 @@ impl Assignment<AtomTerm, ArcSort> {
         &self,
         action: &MappedAction,
         typeinfo: &TypeInfo,
+        ctx: crate::Context,
     ) -> Result<ResolvedAction, TypeError> {
         match action {
             GenericAction::Let(span, var, expr) => {
@@ -599,7 +603,7 @@ impl Assignment<AtomTerm, ArcSort> {
                         sort: ty.clone(),
                         is_global_ref: false,
                     },
-                    self.annotate_expr(expr, typeinfo),
+                    self.annotate_expr(expr, typeinfo, ctx)?,
                 ))
             }
             // Note mapped_var for set is a dummy variable that does not mean anything
@@ -612,17 +616,18 @@ impl Assignment<AtomTerm, ArcSort> {
                 children,
                 rhs,
             ) => {
-                let children: Vec<_> = children
+                let children: Vec<ResolvedExpr> = children
                     .iter()
-                    .map(|child| self.annotate_expr(child, typeinfo))
-                    .collect();
-                let rhs = self.annotate_expr(rhs, typeinfo);
+                    .map(|child| self.annotate_expr(child, typeinfo, ctx))
+                    .collect::<Result<_, _>>()?;
+                let rhs = self.annotate_expr(rhs, typeinfo, ctx)?;
                 let types: Vec<_> = children
                     .iter()
                     .map(|child| child.output_type())
                     .chain(once(rhs.output_type()))
                     .collect();
-                let resolved_call = ResolvedCall::from_resolution(head, &types, typeinfo);
+                let resolved_call =
+                    ResolvedCall::from_resolution(head, &types, typeinfo, ctx, span)?;
                 if !matches!(resolved_call, ResolvedCall::Func(_)) {
                     return Err(TypeError::UnboundFunction(head.clone(), span.clone()));
                 }
@@ -643,10 +648,10 @@ impl Assignment<AtomTerm, ArcSort> {
                 },
                 children,
             ) => {
-                let children: Vec<_> = children
+                let children: Vec<ResolvedExpr> = children
                     .iter()
-                    .map(|child| self.annotate_expr(child, typeinfo))
-                    .collect();
+                    .map(|child| self.annotate_expr(child, typeinfo, ctx))
+                    .collect::<Result<_, _>>()?;
                 let types: Vec<_> = children.iter().map(|child| child.output_type()).collect();
                 let resolved_call =
                     ResolvedCall::from_resolution_func_types(head, &types, typeinfo)
@@ -659,13 +664,16 @@ impl Assignment<AtomTerm, ArcSort> {
                 ))
             }
             GenericAction::Union(span, lhs, rhs) => {
-                let lhs = self.annotate_expr(lhs, typeinfo);
-                let rhs = self.annotate_expr(rhs, typeinfo);
+                let lhs = self.annotate_expr(lhs, typeinfo, ctx)?;
+                let rhs = self.annotate_expr(rhs, typeinfo, ctx)?;
 
                 let sort = lhs.output_type();
                 assert_eq!(sort.name(), rhs.output_type().name());
                 if !sort.is_eq_sort() {
                     return Err(TypeError::NonEqsortUnion(sort, span.clone()));
+                }
+                if !typeinfo.is_sort_unionable(&sort) {
+                    return Err(TypeError::NonUnionableSort(sort, span.clone()));
                 }
 
                 Ok(ResolvedAction::Union(span.clone(), lhs, rhs))
@@ -673,7 +681,7 @@ impl Assignment<AtomTerm, ArcSort> {
             GenericAction::Panic(span, msg) => Ok(ResolvedAction::Panic(span.clone(), msg.clone())),
             GenericAction::Expr(span, expr) => Ok(ResolvedAction::Expr(
                 span.clone(),
-                self.annotate_expr(expr, typeinfo),
+                self.annotate_expr(expr, typeinfo, ctx)?,
             )),
         }
     }
@@ -682,10 +690,11 @@ impl Assignment<AtomTerm, ArcSort> {
         &self,
         mapped_actions: &GenericActions<CorrespondingVar<String, String>, String>,
         typeinfo: &TypeInfo,
+        ctx: crate::Context,
     ) -> Result<ResolvedActions, TypeError> {
         let actions = mapped_actions
             .iter()
-            .map(|action| self.annotate_action(action, typeinfo))
+            .map(|action| self.annotate_action(action, typeinfo, ctx))
             .collect::<Result<_, _>>()?;
 
         Ok(ResolvedActions::new(actions))
@@ -728,8 +737,10 @@ impl Problem<AtomTerm, ArcSort> {
         &mut self,
         query: &Query<StringOrEq, String>,
         typeinfo: &TypeInfo,
+        ctx: crate::Context,
     ) -> Result<(), TypeError> {
-        self.constraints.extend(query.get_constraints(typeinfo)?);
+        self.constraints
+            .extend(query.get_constraints(typeinfo, ctx)?);
         self.range.extend(query.atom_terms());
         Ok(())
     }
@@ -739,10 +750,11 @@ impl Problem<AtomTerm, ArcSort> {
         actions: &GenericCoreActions<String, String>,
         typeinfo: &TypeInfo,
         symbol_gen: &mut SymbolGen,
+        ctx: crate::Context,
     ) -> Result<(), TypeError> {
         for action in actions.0.iter() {
             self.constraints
-                .extend(action.get_constraints(typeinfo, symbol_gen)?);
+                .extend(action.get_constraints(typeinfo, symbol_gen, ctx)?);
 
             // bound vars are added to range
             match action {
@@ -755,22 +767,6 @@ impl Problem<AtomTerm, ArcSort> {
                 _ => (),
             }
         }
-        Ok(())
-    }
-
-    pub(crate) fn add_rule(
-        &mut self,
-        rule: &CoreRule,
-        typeinfo: &TypeInfo,
-        symbol_gen: &mut SymbolGen,
-    ) -> Result<(), TypeError> {
-        let CoreRule {
-            span: _,
-            head,
-            body,
-        } = rule;
-        self.add_query(body, typeinfo)?;
-        self.add_actions(head, typeinfo, symbol_gen)?;
         Ok(())
     }
 
@@ -791,6 +787,7 @@ impl CoreAction {
         &self,
         typeinfo: &TypeInfo,
         symbol_gen: &mut SymbolGen,
+        ctx: crate::Context,
     ) -> Result<Vec<Box<dyn Constraint<AtomTerm, ArcSort>>>, TypeError> {
         match self {
             CoreAction::Let(span, symbol, f, args) => {
@@ -798,16 +795,28 @@ impl CoreAction {
                 args.push(AtomTerm::Var(span.clone(), symbol.clone()));
 
                 Ok(get_literal_and_global_constraints(&args, typeinfo)
-                    .chain(get_atom_application_constraints(f, &args, span, typeinfo)?)
+                    .chain(get_atom_application_constraints(
+                        f, &args, span, typeinfo, ctx,
+                    )?)
                     .collect())
             }
             CoreAction::Set(span, head, args, rhs) => {
+                // Check that we're not trying to set a constructor
+                if let Some(func_type) = typeinfo.get_func_type(head)
+                    && func_type.subtype == crate::ast::FunctionSubtype::Constructor
+                {
+                    return Err(TypeError::SetConstructorDisallowed(
+                        head.clone(),
+                        span.clone(),
+                    ));
+                }
+
                 let mut args = args.clone();
                 args.push(rhs.clone());
 
                 Ok(get_literal_and_global_constraints(&args, typeinfo)
                     .chain(get_atom_application_constraints(
-                        head, &args, span, typeinfo,
+                        head, &args, span, typeinfo, ctx,
                     )?)
                     .collect())
             }
@@ -819,7 +828,7 @@ impl CoreAction {
 
                 Ok(get_literal_and_global_constraints(&args, typeinfo)
                     .chain(get_atom_application_constraints(
-                        head, &args, span, typeinfo,
+                        head, &args, span, typeinfo, ctx,
                     )?)
                     .collect())
             }
@@ -830,14 +839,15 @@ impl CoreAction {
             .chain(once(constraint::eq(lhs.clone(), rhs.clone())))
             .collect()),
             CoreAction::Panic(_ann, _) => Ok(vec![]),
-            CoreAction::LetAtomTerm(span, v, at) => {
-                Ok(get_literal_and_global_constraints(&[at.clone()], typeinfo)
-                    .chain(once(constraint::eq(
-                        AtomTerm::Var(span.clone(), v.clone()),
-                        at.clone(),
-                    )))
-                    .collect())
-            }
+            CoreAction::LetAtomTerm(span, v, at) => Ok(get_literal_and_global_constraints(
+                std::slice::from_ref(at),
+                typeinfo,
+            )
+            .chain(once(constraint::eq(
+                AtomTerm::Var(span.clone(), v.clone()),
+                at.clone(),
+            )))
+            .collect()),
         }
     }
 }
@@ -846,6 +856,7 @@ impl Atom<StringOrEq> {
     pub(crate) fn get_constraints(
         &self,
         type_info: &TypeInfo,
+        ctx: crate::Context,
     ) -> Result<Vec<Box<dyn Constraint<AtomTerm, ArcSort>>>, TypeError> {
         let literal_constraints = get_literal_and_global_constraints(&self.args, type_info);
         match &self.head {
@@ -861,7 +872,7 @@ impl Atom<StringOrEq> {
             }
             StringOrEq::Head(head) => Ok(literal_constraints
                 .chain(get_atom_application_constraints(
-                    head, &self.args, &self.span, type_info,
+                    head, &self.args, &self.span, type_info, ctx,
                 )?)
                 .collect()),
         }
@@ -873,6 +884,7 @@ fn get_atom_application_constraints(
     args: &[AtomTerm],
     span: &Span,
     type_info: &TypeInfo,
+    ctx: crate::Context,
 ) -> Result<Vec<Box<dyn Constraint<AtomTerm, ArcSort>>>, TypeError> {
     // An atom can have potentially different semantics due to polymorphism
     // e.g. (set-empty) can mean any empty set with some element type.
@@ -913,8 +925,15 @@ fn get_atom_application_constraints(
 
     // primitive atom constraints
     if let Some(primitives) = type_info.get_prims(head) {
+        // Each primitive definition records the runtime contexts its
+        // trait permits. For a given (name, signature, ctx) tuple at
+        // most one definition should survive this filter and the XOR
+        // resolves cleanly.
         for p in primitives {
-            let constraints = p.0.get_type_constraints(span).get(args, type_info);
+            if p.context_ids[ctx].is_none() {
+                continue;
+            }
+            let constraints = p.primitive.get_type_constraints(span).get(args, type_info);
             xor_constraints.push(constraints);
         }
     }
@@ -1148,7 +1167,7 @@ pub(crate) fn grounded_check(
                 let (out, inp) = atom.args.split_last().unwrap();
                 let out = out.clone();
                 problem.constraints.push(implies(
-                    format!("grounded_{:?}", out),
+                    out.clone(),
                     inp.to_vec(),
                     Rc::new(move |_| assign(out.clone(), ())),
                 ));
@@ -1178,10 +1197,7 @@ pub(crate) fn grounded_check(
         ConstraintError::UnconstrainedVar(ResolvedAtomTerm::Var(span, v)) => {
             TypeError::Ungrounded(v.to_string(), span)
         }
-        _ => panic!(
-            "unexpected constraint error in groundedness check {:?}",
-            err
-        ),
+        _ => panic!("unexpected constraint error in groundedness check {err:?}"),
     })?;
 
     Ok(())

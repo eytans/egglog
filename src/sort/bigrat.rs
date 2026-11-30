@@ -6,7 +6,7 @@ use super::*;
 /// - Rounding: `floor`, `ceil`, `round`
 /// - Con/Destruction: `bigrat`, `numer`, `denom`
 /// - Comparisons: `<`, `>`, `<=`, `>=`
-/// - Other: `min`, `max`, `to-f64`
+/// - Other: `min`, `max`, `to-f64`, `to-i64`
 #[derive(Debug)]
 pub struct BigRatSort;
 
@@ -32,10 +32,11 @@ impl BaseSort for BigRatSort {
         add_primitive!(eg, "ceil" = |a: Q| -> Q { Q::new(a.0.ceil()) });
         add_primitive!(eg, "round" = |a: Q| -> Q { Q::new(a.round()) });
 
-        add_primitive!(eg, "bigrat" = |a: Z, b: Z| -> Q { Q::new(BigRational::new(a.0, b.0)) });
+        add_primitive!(eg, "bigrat" = |a: Z, b: Z| -?> Q { (!b.0.is_zero()).then(|| Q::new(BigRational::new(a.0, b.0))) });
         add_primitive!(eg, "numer" = |a: Q| -> Z { Z::new(a.numer().clone()) });
         add_primitive!(eg, "denom" = |a: Q| -> Z { Z::new(a.denom().clone()) });
         add_primitive!(eg, "to-f64" = |a: Q| -> F { F::new(OrderedFloat(a.to_f64().unwrap())) });
+        add_primitive!(eg, "to-i64" = |a: Q| -?> i64 { a.is_integer().then(|| a.to_integer()).and_then(|a| a.to_i64()) });
 
         add_primitive!(eg, "pow" = |a: Q, b: Q| -?> Q {
             if !b.is_integer() {
@@ -110,7 +111,7 @@ impl BaseSort for BigRatSort {
         base_values: &BaseValues,
         value: Value,
         termdag: &mut TermDag,
-    ) -> Term {
+    ) -> TermId {
         let rat = base_values.unwrap::<Q>(value);
         let numer = rat.numer();
         let denom = rat.denom();

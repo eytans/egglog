@@ -18,16 +18,16 @@ use std::{
 use crate::numeric_id::{DenseIdMap, NumericId};
 use crossbeam_queue::SegQueue;
 use hashbrown::HashTable;
-use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 use rustc_hash::FxHasher;
 use sharded_hash_table::ShardedHashTable;
 
 use crate::{
     Pooled, TableChange, TableId,
     action::ExecutionState,
-    common::{HashMap, ShardData, ShardId, SubsetTracker, Value},
+    common::{ShardData, ShardId, SubsetTracker, Value},
     hash_index::{ColumnIndex, Index},
-    offsets::{OffsetRange, Offsets, RowId, Subset, SubsetRef},
+    offsets::{OffsetRange, Offsets, RowId, SortedOffsetVector, Subset, SubsetRef},
+    parallel,
     parallel_heuristics::parallelize_table_op,
     pool::with_pool_set,
     row_buffer::{ParallelRowBufWriter, RowBuffer},
@@ -42,28 +42,154 @@ mod sharded_hash_table;
 #[cfg(test)]
 mod tests;
 
-// NB: Having this type def lets us switch between 64 and 32 bits of hashcode.
-//
-// We should consider just using u64 everywhere though. Hashbrown doesn't play nicely with 32-bit
-// hashcodes because it uses both the high and low bits of a 64-bit code.
+const PARALLEL_INSERT_BATCH_SIZE: usize = 1 << 12;
 
-type HashCode = u64;
+/// The complete hash used to choose a physical shard.
+///
+/// Only this representation may be passed to [`ShardData::shard_id`]. The
+/// compact hash deliberately omits the shard-selection bits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+struct FullHash(u64);
+
+/// The 32-bit hash fingerprint cached beside rows and table entries.
+///
+/// Bits 0..25 preserve the full hash's low bucket-index bits, while bits
+/// 25..32 preserve hashbrown's exact seven-bit H2 tag from the top of the
+/// target's effective hash word.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+struct CompactHash(u32);
+
+impl CompactHash {
+    const LOW_BITS: u32 = 25;
+    const LOW_MASK: u64 = (1 << Self::LOW_BITS) - 1;
+    const H2_BITS: u32 = 7;
+    const H2_MASK: u64 = (1 << Self::H2_BITS) - 1;
+    const H2_SHIFT: u32 = if usize::BITS < u64::BITS {
+        usize::BITS - Self::H2_BITS
+    } else {
+        u64::BITS - Self::H2_BITS
+    };
+
+    #[inline]
+    fn from_full(full: FullHash) -> Self {
+        let low = full.0 & Self::LOW_MASK;
+        let h2 = (full.0 >> Self::H2_SHIFT) & Self::H2_MASK;
+        Self((low | (h2 << Self::LOW_BITS)) as u32)
+    }
+
+    #[inline]
+    fn from_value(value: Value) -> Self {
+        Self(value.rep())
+    }
+
+    #[inline]
+    fn as_value(self) -> Value {
+        Value::new(self.0)
+    }
+
+    #[inline]
+    fn probe(self) -> ProbeHash {
+        let low = self.0 as u64;
+        let h2 = low >> Self::LOW_BITS;
+        ProbeHash(low | (h2 << Self::H2_SHIFT))
+    }
+}
+
+/// A reconstructed 64-bit hash used only at hashbrown's raw API boundary.
+///
+/// This has the cached low bucket bits and exact H2 tag, but it does not
+/// contain the bits needed to recover a physical shard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+struct ProbeHash(u64);
+
+impl ProbeHash {
+    #[inline]
+    fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// The two independent products of hashing a row.
+///
+/// `shard` is computed from the full hash before compaction. `compact` is the
+/// fingerprint cached after the row has already been routed to that shard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ShardHash {
+    shard: ShardId,
+    compact: CompactHash,
+}
+
+impl ShardHash {
+    #[inline]
+    fn from_full(shard_data: ShardData, full: FullHash) -> Self {
+        Self {
+            shard: shard_data.shard_id(full.0),
+            compact: CompactHash::from_full(full),
+        }
+    }
+}
 
 /// A pointer to a row in the table.
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub(crate) struct TableEntry {
-    hashcode: HashCode,
+    hash: CompactHash,
     row: RowId,
 }
 
 impl TableEntry {
-    fn hashcode(&self) -> u64 {
-        // We keep the cast here to make it easy to switch to HashCode=u32.
-        #[allow(clippy::unnecessary_cast)]
-        {
-            self.hashcode as u64
+    /// Adapter for hashbrown callbacks, which require the raw `u64`.
+    fn raw_probe_hash(&self) -> u64 {
+        self.hash.probe().raw()
+    }
+}
+
+/// Producer-local rows for one physical hash-table shard.
+///
+/// This preserves producer order and performs no seal/scatter step. A compact
+/// hash is stored as a trailing `Value` in each physical row, matching
+/// `TaggedRowBuffer`'s one-allocation layout.
+#[derive(Clone)]
+struct HashedRowBuffer {
+    arity: usize,
+    values: Vec<Value>,
+}
+
+impl HashedRowBuffer {
+    fn new(arity: usize) -> Self {
+        Self {
+            arity,
+            values: Vec::new(),
         }
     }
+
+    fn add_row(&mut self, hash: CompactHash, row: &[Value]) {
+        assert_eq!(row.len(), self.arity);
+        self.values.extend_from_slice(row);
+        self.values.push(hash.as_value());
+    }
+
+    fn len(&self) -> usize {
+        self.values.len() / (self.arity + 1)
+    }
+
+    fn rows_hashed(&self) -> impl Iterator<Item = (CompactHash, &[Value])> {
+        debug_assert_eq!(self.values.len() % (self.arity + 1), 0);
+        self.values.chunks_exact(self.arity + 1).map(|tagged| {
+            let hash = CompactHash::from_value(tagged[self.arity]);
+            (hash, &tagged[..self.arity])
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct KnownRemoval {
+    hash: CompactHash,
+    row: RowId,
 }
 
 /// The core data for a table.
@@ -140,7 +266,7 @@ pub struct SortedWritesTable {
 
     n_keys: usize,
     n_columns: usize,
-    sort_by: Option<ColumnId>,
+    sort_by: ColumnId,
     offsets: Vec<(Value, RowId)>,
 
     pending_state: Arc<PendingState>,
@@ -149,6 +275,8 @@ pub struct SortedWritesTable {
     rebuild_index: Index<ColumnIndex>,
     // Used to manage incremental rebuilds.
     subset_tracker: SubsetTracker,
+    // Full-scan work spent on sparse updates while `rebuild_index` was stale.
+    full_scan_credit: usize,
 }
 
 impl Clone for SortedWritesTable {
@@ -166,67 +294,18 @@ impl Clone for SortedWritesTable {
             to_rebuild: self.to_rebuild.clone(),
             rebuild_index: Index::new(self.to_rebuild.clone(), ColumnIndex::new()),
             subset_tracker: Default::default(),
-        }
-    }
-}
-
-/// A variant of [`RowBuffer`] that can handle arity 0.
-///
-/// We use this to handle empty keys, where the deletion API needs to handle "row buffers of empty
-/// rows". The goal here is to keep most of the API RowBuffer-centric and avoid complicating the
-/// code too much: actual code that was optimized to handle arity 0 would look a bit different.
-#[derive(Clone)]
-enum ArbitraryRowBuffer {
-    NonEmpty(RowBuffer),
-    Empty { rows: usize },
-}
-
-impl ArbitraryRowBuffer {
-    fn new(arity: usize) -> ArbitraryRowBuffer {
-        if arity == 0 {
-            ArbitraryRowBuffer::Empty { rows: 0 }
-        } else {
-            ArbitraryRowBuffer::NonEmpty(RowBuffer::new(arity))
-        }
-    }
-
-    fn add_row(&mut self, row: &[Value]) {
-        match self {
-            ArbitraryRowBuffer::NonEmpty(buf) => {
-                buf.add_row(row);
-            }
-            ArbitraryRowBuffer::Empty { rows } => {
-                *rows += 1;
-            }
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            ArbitraryRowBuffer::NonEmpty(buf) => buf.len(),
-            ArbitraryRowBuffer::Empty { rows } => *rows,
-        }
-    }
-
-    fn for_each(&self, mut f: impl FnMut(&[Value])) {
-        match self {
-            ArbitraryRowBuffer::NonEmpty(buf) => {
-                for row in buf.iter() {
-                    f(row);
-                }
-            }
-            ArbitraryRowBuffer::Empty { rows } => {
-                for _ in 0..*rows {
-                    f(&[]);
-                }
-            }
+            full_scan_credit: 0,
         }
     }
 }
 
 struct Buffer {
-    pending_rows: DenseIdMap<ShardId, RowBuffer>,
-    pending_removals: DenseIdMap<ShardId, ArbitraryRowBuffer>,
+    pending_rows: DenseIdMap<ShardId, HashedRowBuffer>,
+    pending_removals: DenseIdMap<ShardId, HashedRowBuffer>,
+    /// Removals whose row ID was already found during rebuilding, grouped by
+    /// physical shard. Carrying the compact hash and row ID avoids a second
+    /// key lookup; deletion still checks the row ID so a newer row survives.
+    pending_known_removals: DenseIdMap<ShardId, Vec<KnownRemoval>>,
     state: Weak<PendingState>,
     n_cols: u32,
     n_keys: u32,
@@ -235,21 +314,22 @@ struct Buffer {
 
 impl MutationBuffer for Buffer {
     fn stage_insert(&mut self, row: &[Value]) {
-        let (shard, _) = hash_code(self.shard_data, row, self.n_keys as _);
+        let hash = shard_hash(self.shard_data, row, self.n_keys as _);
         self.pending_rows
-            .get_or_insert(shard, || RowBuffer::new(self.n_cols as _))
-            .add_row(row);
+            .get_or_insert(hash.shard, || HashedRowBuffer::new(self.n_cols as _))
+            .add_row(hash.compact, row);
     }
     fn stage_remove(&mut self, key: &[Value]) {
-        let (shard, _) = hash_code(self.shard_data, key, self.n_keys as _);
+        let hash = shard_hash(self.shard_data, key, self.n_keys as _);
         self.pending_removals
-            .get_or_insert(shard, || ArbitraryRowBuffer::new(self.n_keys as _))
-            .add_row(key);
+            .get_or_insert(hash.shard, || HashedRowBuffer::new(self.n_keys as _))
+            .add_row(hash.compact, key);
     }
     fn fresh_handle(&self) -> Box<dyn MutationBuffer> {
         Box::new(Buffer {
-            pending_rows: Default::default(),
-            pending_removals: Default::default(),
+            pending_rows: DenseIdMap::with_capacity(self.shard_data.n_shards()),
+            pending_removals: DenseIdMap::with_capacity(self.shard_data.n_shards()),
+            pending_known_removals: DenseIdMap::with_capacity(self.shard_data.n_shards()),
             state: self.state.clone(),
             n_cols: self.n_cols,
             n_keys: self.n_keys,
@@ -258,30 +338,47 @@ impl MutationBuffer for Buffer {
     }
 }
 
+impl Buffer {
+    fn stage_remove_row(&mut self, row: RowId, key: &[Value]) {
+        let hash = shard_hash(self.shard_data, key, self.n_keys as _);
+        self.pending_known_removals
+            .get_or_insert(hash.shard, Vec::new)
+            .push(KnownRemoval {
+                hash: hash.compact,
+                row,
+            });
+    }
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
         if let Some(state) = self.state.upgrade() {
             let mut rows = 0;
-            for shard_id in 0..self.pending_rows.n_ids() {
-                let shard = ShardId::from_usize(shard_id);
-                let Some(buf) = self.pending_rows.take(shard) else {
-                    continue;
-                };
-                rows += buf.len();
-                state.pending_rows[shard].push(buf);
+            for shard_index in 0..self.pending_rows.n_ids() {
+                let shard = ShardId::from_usize(shard_index);
+                if let Some(buffer) = self.pending_rows.take(shard) {
+                    rows += buffer.len();
+                    state.pending_rows[shard].push(buffer);
+                }
             }
             state.total_rows.fetch_add(rows, Ordering::Relaxed);
 
-            let mut rows = 0;
-            for shard_id in 0..self.pending_removals.n_ids() {
-                let shard = ShardId::from_usize(shard_id);
-                let Some(buf) = self.pending_removals.take(shard) else {
-                    continue;
-                };
-                rows += buf.len();
-                state.pending_removals[shard].push(buf);
+            let mut removals = 0;
+            for shard_index in 0..self.pending_removals.n_ids() {
+                let shard = ShardId::from_usize(shard_index);
+                if let Some(buffer) = self.pending_removals.take(shard) {
+                    removals += buffer.len();
+                    state.pending_removals[shard].push(buffer);
+                }
             }
-            state.total_removals.fetch_add(rows, Ordering::Relaxed);
+            for shard_index in 0..self.pending_known_removals.n_ids() {
+                let shard = ShardId::from_usize(shard_index);
+                if let Some(buffer) = self.pending_known_removals.take(shard) {
+                    removals += buffer.len();
+                    state.pending_known_removals[shard].push(buffer);
+                }
+            }
+            state.total_removals.fetch_add(removals, Ordering::Relaxed);
         }
     }
 }
@@ -295,6 +392,7 @@ impl Table for SortedWritesTable {
     }
     fn clear(&mut self) {
         self.pending_state.clear();
+        self.full_scan_credit = 0;
         if self.data.data.len() == 0 {
             return;
         }
@@ -309,7 +407,6 @@ impl Table for SortedWritesTable {
             n_keys: self.n_keys,
             n_vals: self.n_columns - self.n_keys,
             uncacheable_columns: Default::default(),
-            allows_delete: true,
         }
     }
 
@@ -321,6 +418,10 @@ impl Table for SortedWritesTable {
         exec_state: &mut ExecutionState,
     ) -> bool {
         self.do_rebuild(table_id, table, next_ts, exec_state)
+    }
+
+    fn refresh_rows_for_values(&mut self, dirty_ids: &[Value], next_ts: Value) -> bool {
+        SortedWritesTable::refresh_rows_for_values(self, dirty_ids, next_ts)
     }
 
     fn version(&self) -> TableVersion {
@@ -341,6 +442,10 @@ impl Table for SortedWritesTable {
         Subset::Dense(OffsetRange::new(RowId::new(0), self.data.next_row()))
     }
 
+    fn has_stale_rows(&self) -> bool {
+        self.data.stale_rows > 0
+    }
+
     fn len(&self) -> usize {
         self.data.data.len() - self.data.stale_rows
     }
@@ -359,15 +464,26 @@ impl Table for SortedWritesTable {
             hi.index(),
             self.data.data.len()
         );
-        // SAFETY: subsets are sorted, low must be at most hi, and hi is less
-        // than the length of the table.
-        subset.offsets(|row| unsafe {
-            if let Some(vals) = self.data.get_row_unchecked(row) {
-                f(row, vals)
-            }
-        })
+        if self.data.stale_rows == 0 {
+            // Fast path: no stale rows, skip is_stale check per row.
+            // SAFETY: subsets are sorted, low must be at most hi, and hi is less
+            // than the length of the table.
+            // TODO: provide a safe API for this `get_row_unchecked` usage since we have
+            // checked the full bounds above.
+            subset.offsets(|row| unsafe { f(row, self.data.data.get_row_unchecked(row)) })
+        } else {
+            // SAFETY: same as above.
+            subset.offsets(|row| unsafe {
+                if let Some(vals) = self.data.get_row_unchecked(row) {
+                    f(row, vals)
+                }
+            })
+        }
     }
 
+    /// Stale rows are skipped, constrained or not, so a caller need not filter
+    /// them back out of the rows it receives. `tests/repro-stale-rows.egg`
+    /// guards the constrained path.
     fn scan_generic_bounded(
         &self,
         subset: SubsetRef,
@@ -379,19 +495,42 @@ impl Table for SortedWritesTable {
     where
         Self: Sized,
     {
+        let Some((_low, hi)) = subset.bounds() else {
+            // Empty subset
+            return None;
+        };
+        assert!(
+            hi.index() <= self.data.data.len(),
+            "{} vs. {}",
+            hi.index(),
+            self.data.data.len()
+        );
         if cs.is_empty() {
-            subset
-                .iter_bounded(start.index(), start.index() + n, |row| {
-                    let Some(entry) = self.data.get_row(row) else {
-                        return;
-                    };
-                    f(row, entry);
-                })
-                .map(Offset::from_usize)
+            if self.data.stale_rows == 0 {
+                // Fast path: no stale rows, skip bounds check and is_stale check.
+                // SAFETY: all row IDs are in-bounds.
+                subset
+                    .iter_bounded(start.index(), start.index() + n, |row| {
+                        let entry = unsafe { self.data.data.get_row_unchecked(row) };
+                        f(row, entry);
+                    })
+                    .map(Offset::from_usize)
+            } else {
+                subset
+                    .iter_bounded(start.index(), start.index() + n, |row| {
+                        // SAFETY: all row IDs are in-bounds.
+                        let Some(entry) = (unsafe { self.data.get_row_unchecked(row) }) else {
+                            return;
+                        };
+                        f(row, entry);
+                    })
+                    .map(Offset::from_usize)
+            }
         } else {
             subset
                 .iter_bounded(start.index(), start.index() + n, |row| {
-                    let Some(entry) = self.get_if(cs, row) else {
+                    // SAFETY: all row IDs are in-bounds.
+                    let Some(entry) = (unsafe { self.get_if_unchecked(cs, row) }) else {
                         return;
                     };
                     f(row, entry);
@@ -401,7 +540,7 @@ impl Table for SortedWritesTable {
     }
 
     fn fast_subset(&self, constraint: &Constraint) -> Option<Subset> {
-        let sort_by = self.sort_by?;
+        let sort_by = self.sort_by;
         match constraint {
             Constraint::Eq { .. } => None,
             Constraint::EqConst { col, val } => {
@@ -476,23 +615,45 @@ impl Table for SortedWritesTable {
         subset
     }
 
+    fn refine_ref(&self, subset: SubsetRef, cs: &[Constraint], _check_live: bool) -> Subset {
+        // Single fused pass: `eval` reads each row once, checking liveness
+        // (`get_row` skips stale rows) and all constraints together. A dense
+        // input whose rows all survive stays dense.
+        let n = subset.size();
+        let mut vec: Pooled<SortedOffsetVector> = with_pool_set(|ps| ps.get());
+        subset.offsets(|row| {
+            if self.eval(cs, row) {
+                // SAFETY: `offsets` visits rows in ascending order.
+                unsafe { vec.push_unchecked(row) }
+            }
+        });
+        if let SubsetRef::Dense(range) = subset
+            && vec.slice().inner().len() == n
+        {
+            return Subset::Dense(range);
+        }
+        Subset::Sparse(vec)
+    }
+
+    fn contains_match(&self, subset: SubsetRef, cs: &[Constraint]) -> bool {
+        // `eval` rejects stale rows, so this is a short-circuiting
+        // `refine_ref(subset, cs, true).is_empty()`.
+        match subset {
+            SubsetRef::Dense(range) => (range.start.index()..range.end.index())
+                .any(|row| self.eval(cs, RowId::from_usize(row))),
+            SubsetRef::Sparse(rows) => rows.iter().any(|row| self.eval(cs, row)),
+        }
+    }
+
     fn new_buffer(&self) -> Box<dyn MutationBuffer> {
-        let n_shards = self.hash.shard_data().n_shards();
-        Box::new(Buffer {
-            pending_rows: DenseIdMap::with_capacity(n_shards),
-            pending_removals: DenseIdMap::with_capacity(n_shards),
-            state: Arc::downgrade(&self.pending_state),
-            n_keys: u32::try_from(self.n_keys).expect("n_keys should fit in u32"),
-            n_cols: u32::try_from(self.n_columns).expect("n_columns should fit in u32"),
-            shard_data: self.hash.shard_data(),
-        })
+        Box::new(self.new_table_buffer())
     }
 
     fn merge(&mut self, exec_state: &mut ExecutionState) -> TableChange {
-        let removed = self.do_delete();
+        self.do_delete();
         let added = self.do_insert(exec_state);
         self.maybe_rehash();
-        TableChange { removed, added }
+        TableChange { added }
     }
 
     fn get_row(&self, key: &[Value]) -> Option<Row> {
@@ -513,8 +674,21 @@ impl Table for SortedWritesTable {
 }
 
 impl SortedWritesTable {
+    fn new_table_buffer(&self) -> Buffer {
+        let n_shards = self.hash.shard_data().n_shards();
+        Buffer {
+            pending_rows: DenseIdMap::with_capacity(n_shards),
+            pending_removals: DenseIdMap::with_capacity(n_shards),
+            pending_known_removals: DenseIdMap::with_capacity(n_shards),
+            state: Arc::downgrade(&self.pending_state),
+            n_keys: u32::try_from(self.n_keys).expect("n_keys should fit in u32"),
+            n_cols: u32::try_from(self.n_columns).expect("n_columns should fit in u32"),
+            shard_data: self.hash.shard_data(),
+        }
+    }
+
     /// Create a new [`SortedWritesTable`] with the given number of keys,
-    /// columns, and an optional sort column.
+    /// columns, and a sort column (normally the timestamp).
     ///
     /// The `merge_fn` is used to evaluate conflicts when more than one row is
     /// inserted with the same primary key. The old and new proposed values are
@@ -527,7 +701,7 @@ impl SortedWritesTable {
     pub fn new(
         n_keys: usize,
         n_columns: usize,
-        sort_by: Option<ColumnId>,
+        sort_by: ColumnId,
         to_rebuild: Vec<ColumnId>,
         merge_fn: Box<MergeFn>,
     ) -> Self {
@@ -547,58 +721,62 @@ impl SortedWritesTable {
             to_rebuild,
             rebuild_index,
             subset_tracker: Default::default(),
+            full_scan_credit: 0,
         }
     }
 
-    /// Flush all pending removals, in parallel.
+    /// Flush pending removals in coarse shard partitions. Each worker first
+    /// probes and erases all entries in its partition, then marks the removed
+    /// rows stale as a separate write-only pass.
     fn parallel_delete(&mut self) -> bool {
-        let shard_data = self.hash.shard_data();
-        let stale_delta: usize = self
-            .hash
-            .mut_shards()
-            .par_iter_mut()
-            .enumerate()
-            .filter_map(|(shard_id, shard)| {
-                let shard_id = ShardId::from_usize(shard_id);
-                if self.pending_state.pending_removals[shard_id].is_empty() {
-                    return None;
-                }
-                Some((shard_id, shard))
-            })
-            .map(|(shard_id, shard)| {
-                let queue = &self.pending_state.pending_removals[shard_id];
-                let mut marked_stale = 0;
-                while let Some(buf) = queue.pop() {
-                    buf.for_each(|to_remove| {
-                        let (actual_shard, hc) = hash_code(shard_data, to_remove, self.n_keys);
-                        assert_eq!(actual_shard, shard_id);
-                        if let Ok(entry) = shard.find_entry(hc, |entry| {
-                            entry.hashcode == (hc as _)
-                                && &self.data.get_row(entry.row).unwrap()[0..self.n_keys]
-                                    == to_remove
-                        }) {
-                            let (ent, _) = entry.remove();
-                            // SAFETY: The safety requirements of
-                            // `set_stale_shared` are that there are no
-                            // concurrent accesses to `row`. No other threads
-                            // can access this row within this method because
-                            // different `shards` partition the space
-                            // (guaranteed by the assertion above), and we
-                            // launch at most one thread per shard.
-                            marked_stale +=
-                                unsafe { !self.data.data.set_stale_shared(ent.row) } as usize;
+        let pending_removals = &self.pending_state.pending_removals;
+        let pending_known_removals = &self.pending_state.pending_known_removals;
+        let data = &self.data.data;
+        let n_keys = self.n_keys;
+        let stale_delta: usize =
+            parallel::map_chunks_mut(self.hash.mut_shards(), |base_shard, shards| {
+                let mut removed_rows = with_pool_set(|ps| ps.get::<Vec<RowId>>());
+                for (shard_offset, shard) in shards.iter_mut().enumerate() {
+                    let shard_id = ShardId::from_usize(base_shard + shard_offset);
+                    let removal_buffers = drain_queue(&pending_removals[shard_id]);
+                    for buf in &removal_buffers {
+                        debug_assert_eq!(buf.arity, n_keys);
+                        for (hash, to_remove) in buf.rows_hashed() {
+                            if let Ok(entry) = shard.find_entry(hash.probe().raw(), |entry| {
+                                entry.hash == hash
+                                    && &data.get_row(entry.row)[0..n_keys] == to_remove
+                            }) {
+                                let (ent, _) = entry.remove();
+                                removed_rows.push(ent.row);
+                            }
                         }
-                    });
+                    }
+                    let known_buffers = drain_queue(&pending_known_removals[shard_id]);
+                    for buf in &known_buffers {
+                        for removal in buf {
+                            if let Ok(entry) = shard
+                                .find_entry(removal.hash.probe().raw(), |entry| {
+                                    entry.hash == removal.hash && entry.row == removal.row
+                                })
+                            {
+                                let (ent, _) = entry.remove();
+                                removed_rows.push(ent.row);
+                            }
+                        }
+                    }
                 }
-                marked_stale
+                // SAFETY: A worker exclusively owns every shard in this
+                // partition. Live rows have exactly one primary-key entry,
+                // so successful removals yield disjoint rows across tasks.
+                unsafe { mark_rows_stale(data, &removed_rows) };
+                removed_rows.len()
             })
+            .into_iter()
             .sum();
-        // Update the stale count with the total marked stale.
         self.data.stale_rows += stale_delta;
         stale_delta > 0
     }
     fn serial_delete(&mut self) -> bool {
-        let shard_data = self.hash.shard_data();
         let mut changed = false;
         self.hash
             .mut_shards()
@@ -606,13 +784,12 @@ impl SortedWritesTable {
             .enumerate()
             .for_each(|(shard_id, shard)| {
                 let shard_id = ShardId::from_usize(shard_id);
-                let queue = &self.pending_state.pending_removals[shard_id];
-                while let Some(buf) = queue.pop() {
-                    buf.for_each(|to_remove| {
-                        let (actual_shard, hc) = hash_code(shard_data, to_remove, self.n_keys);
-                        assert_eq!(actual_shard, shard_id);
-                        if let Ok(entry) = shard.find_entry(hc, |entry| {
-                            entry.hashcode == (hc as _)
+                let removal_buffers = drain_queue(&self.pending_state.pending_removals[shard_id]);
+                for buf in &removal_buffers {
+                    debug_assert_eq!(buf.arity, self.n_keys);
+                    for (hash, to_remove) in buf.rows_hashed() {
+                        if let Ok(entry) = shard.find_entry(hash.probe().raw(), |entry| {
+                            entry.hash == hash
                                 && &self.data.get_row(entry.row).unwrap()[0..self.n_keys]
                                     == to_remove
                         }) {
@@ -620,38 +797,47 @@ impl SortedWritesTable {
                             self.data.set_stale(ent.row);
                             changed = true;
                         }
-                    })
+                    }
+                }
+                let known_buffers =
+                    drain_queue(&self.pending_state.pending_known_removals[shard_id]);
+                for buf in &known_buffers {
+                    for removal in buf {
+                        if let Ok(entry) = shard.find_entry(removal.hash.probe().raw(), |entry| {
+                            entry.hash == removal.hash && entry.row == removal.row
+                        }) {
+                            let (ent, _) = entry.remove();
+                            self.data.set_stale(ent.row);
+                            changed = true;
+                        }
+                    }
                 }
             });
         changed
     }
 
-    fn do_delete(&mut self) -> bool {
+    fn do_delete(&mut self) {
         let total = self.pending_state.total_removals.swap(0, Ordering::Relaxed);
 
         if parallelize_table_op(total) {
             self.parallel_delete()
         } else {
             self.serial_delete()
-        }
+        };
     }
 
     fn do_insert(&mut self, exec_state: &mut ExecutionState) -> bool {
         let total = self.pending_state.total_rows.swap(0, Ordering::Relaxed);
         self.data.data.reserve(total);
         if parallelize_table_op(total) {
-            if let Some(col) = self.sort_by {
-                self.parallel_insert(
-                    exec_state,
-                    SortChecker {
-                        col,
-                        current: None,
-                        baseline: self.offsets.last().map(|(v, _)| *v),
-                    },
-                )
-            } else {
-                self.parallel_insert(exec_state, ())
-            }
+            self.parallel_insert(
+                exec_state,
+                SortChecker {
+                    col: self.sort_by,
+                    current: None,
+                    baseline: self.offsets.last().map(|(v, _)| *v),
+                },
+            )
         } else {
             self.serial_insert(exec_state)
         }
@@ -661,156 +847,89 @@ impl SortedWritesTable {
         let mut changed = false;
         let n_keys = self.n_keys;
         let mut scratch = with_pool_set(|ps| ps.get::<Vec<Value>>());
-        for (_outer_shard, queue) in self.pending_state.pending_rows.iter() {
-            if let Some(sort_by) = self.sort_by {
-                while let Some(buf) = queue.pop() {
-                    for query in buf.non_stale() {
-                        let key = &query[0..n_keys];
-                        let entry = get_entry_mut(query, n_keys, &mut self.hash, |row| {
-                            let Some(row) = self.data.get_row(row) else {
-                                return false;
-                            };
-                            &row[0..n_keys] == key
-                        });
-
-                        if let Some(row) = entry {
-                            // First case: overwriting an existing value. Apply merge
-                            // function. Insert new row and update hash table if merge
-                            // changes anything.
+        for (outer_shard, queue) in self.pending_state.pending_rows.iter() {
+            let buffers = drain_queue(queue);
+            let incoming = buffers.iter().map(HashedRowBuffer::len).sum();
+            self.hash.mut_shards()[outer_shard.index()]
+                .reserve(incoming, TableEntry::raw_probe_hash);
+            for buf in &buffers {
+                for (hash, query) in buf.rows_hashed() {
+                    if query.first().is_some_and(Value::is_stale) {
+                        continue;
+                    }
+                    let key = &query[0..n_keys];
+                    use hashbrown::hash_table::Entry;
+                    match self.hash.mut_shards()[outer_shard.index()].entry(
+                        hash.probe().raw(),
+                        |entry| {
+                            entry.hash == hash
+                                && self
+                                    .data
+                                    .get_row(entry.row)
+                                    .is_some_and(|row| &row[0..n_keys] == key)
+                        },
+                        TableEntry::raw_probe_hash,
+                    ) {
+                        Entry::Occupied(mut entry) => {
+                            let old_row = entry.get().row;
                             let cur = self
                                 .data
-                                .get_row(*row)
+                                .get_row(old_row)
                                 .expect("table should not point to stale entry");
                             if (self.merge)(exec_state, cur, query, &mut scratch) {
-                                let sort_val = query[sort_by.index()];
+                                debug_assert_eq!(&scratch[0..n_keys], key);
                                 let new = self.data.add_row(&scratch);
-                                if let Some(largest) = self.offsets.last().map(|(v, _)| *v) {
-                                    assert!(
-                                        sort_val >= largest,
-                                        "inserting row that violates sort order ({sort_val:?} vs. {largest:?})"
-                                    );
-                                    if sort_val > largest {
-                                        self.offsets.push((sort_val, new));
-                                    }
-                                } else {
-                                    self.offsets.push((sort_val, new));
-                                }
-                                self.data.set_stale(*row);
-                                *row = new;
+                                update_sort_offsets(self.sort_by, &scratch, new, &mut self.offsets);
+                                self.data.set_stale(old_row);
+                                entry.get_mut().row = new;
                                 changed = true;
                             }
                             scratch.clear();
-                        } else {
-                            let sort_val = query[sort_by.index()];
-                            // New value: update invariants.
+                        }
+                        Entry::Vacant(entry) => {
                             let new = self.data.add_row(query);
-                            if let Some(largest) = self.offsets.last().map(|(v, _)| *v) {
-                                assert!(
-                                    sort_val >= largest,
-                                    "inserting row that violates sort order {sort_val:?} vs. {largest:?}"
-                                );
-                                if sort_val > largest {
-                                    self.offsets.push((sort_val, new));
-                                }
-                            } else {
-                                self.offsets.push((sort_val, new));
-                            }
-                            let (shard, hc) = hash_code(self.hash.shard_data(), query, self.n_keys);
-                            debug_assert_eq!(shard, _outer_shard);
-                            self.hash.mut_shards()[shard.index()].insert_unique(
-                                hc as _,
-                                TableEntry {
-                                    hashcode: hc as _,
-                                    row: new,
-                                },
-                                TableEntry::hashcode,
-                            );
+                            update_sort_offsets(self.sort_by, query, new, &mut self.offsets);
+                            entry.insert(TableEntry { hash, row: new });
                             changed = true;
                         }
                     }
                 }
-            } else {
-                // Simplified variant without the sorting constraint.
-                while let Some(buf) = queue.pop() {
-                    for query in buf.non_stale() {
-                        let key = &query[0..n_keys];
-                        let entry = get_entry_mut(query, n_keys, &mut self.hash, |row| {
-                            let Some(row) = self.data.get_row(row) else {
-                                return false;
-                            };
-                            &row[0..n_keys] == key
-                        });
-
-                        if let Some(row) = entry {
-                            let cur = self
-                                .data
-                                .get_row(*row)
-                                .expect("table should not point to stale entry");
-                            if (self.merge)(exec_state, cur, query, &mut scratch) {
-                                let new = self.data.add_row(&scratch);
-                                self.data.set_stale(*row);
-                                *row = new;
-                                changed = true;
-                            }
-                            scratch.clear();
-                        } else {
-                            // New value: update invariants.
-                            let new = self.data.add_row(query);
-                            let (shard, hc) = hash_code(self.hash.shard_data(), query, self.n_keys);
-                            debug_assert_eq!(shard, _outer_shard);
-                            self.hash.mut_shards()[shard.index()].insert_unique(
-                                hc as _,
-                                TableEntry {
-                                    hashcode: hc as _,
-                                    row: new,
-                                },
-                                TableEntry::hashcode,
-                            );
-                            changed = true;
-                        }
-                    }
-                }
-            };
+            }
         }
         changed
     }
 
-    fn parallel_insert<C: OrderingChecker>(
-        &mut self,
-        exec_state: &ExecutionState,
-        checker: C,
-    ) -> bool {
-        const BATCH_SIZE: usize = 1 << 18;
+    fn parallel_insert(&mut self, exec_state: &ExecutionState, checker: SortChecker) -> bool {
         // Parallel insert uses one giant parallel foreach. We have updates
         // pre-sharded, and one logical thread can process updates for each
         // shard independently. Updates happen in three phases, which comments
         // describe below.
-        let shard_data = self.hash.shard_data();
         let n_keys = self.n_keys;
         let n_cols = self.n_columns;
         let next_offset = RowId::from_usize(self.data.data.len());
         let row_writer = self.data.data.parallel_writer();
-        let pending_adds = self
-            .hash
-            .mut_shards()
-            .par_iter_mut()
-            .enumerate()
-            .map(|(shard_id, shard)| {
-                let shard_id = ShardId::from_usize(shard_id);
-                let mut checker = checker.clone();
-                let mut exec_state = exec_state.clone();
-                let mut scratch = with_pool_set(|ps| ps.get::<Vec<Value>>());
-                let queue = &self.pending_state.pending_rows[shard_id];
-                let mut marked_stale = 0usize;
-                let mut staged = StagedOutputs::new(n_keys, n_cols, BATCH_SIZE);
-                let mut changed = false;
-                // The core flush loop: We call once `staged` reaches `BATCH_SIZE` or
-                // when we're done.
-                macro_rules! flush_staged_outputs {
-                    () => {{
+        let pending_rows = &self.pending_state.pending_rows;
+        let merge = self.merge.clone();
+        let pending_adds = parallel::map_mut(self.hash.mut_shards(), |shard_id, shard| {
+            let shard_id = ShardId::from_usize(shard_id);
+            let mut checker = checker;
+            let mut exec_state = exec_state.clone();
+            let mut scratch = with_pool_set(|ps| ps.get::<Vec<Value>>());
+            let queue = &pending_rows[shard_id];
+            let buffers = drain_queue(queue);
+            let incoming = buffers.iter().map(HashedRowBuffer::len).sum();
+            shard.reserve(incoming, TableEntry::raw_probe_hash);
+            let mut marked_stale = 0usize;
+            let mut staged = CoalescedInsertBatch::new(n_keys, n_cols, PARALLEL_INSERT_BATCH_SIZE);
+            let mut changed = false;
+            // Flush after a bounded number of staged physical rows.
+            macro_rules! flush_insert_batch {
+                () => {{
+                    if !staged.is_empty() {
                         // Phase 2: Write the staged rows to the row writer. This only
                         // works due to the `ParallelRowBufWriter` machinery.
-                        let start_row = staged.write_output(&row_writer);
+                        let (start_row, stale) = staged.write_output(&row_writer);
+                        marked_stale += stale;
                         // Phase 3: With the values buffered in the row buffer, we can
                         // write them back to the shard, pointed to the correct rows.
 
@@ -821,12 +940,13 @@ impl SortedWritesTable {
                         // contention.
                         let mut cur_row = start_row;
                         let read_handle = row_writer.read_handle();
-                        for row in staged.rows() {
+                        for (hash, row) in staged.rows_hashed() {
+                            if row.first().is_some_and(Value::is_stale) {
+                                cur_row = cur_row.inc();
+                                continue;
+                            }
                             use hashbrown::hash_table::Entry;
-                            checker.check_local(row);
-                            changed = true;
                             let key = &row[0..n_keys];
-                            let (_actual_shard, hc) = hash_code(shard_data, row, n_keys);
                             #[cfg(any(debug_assertions, test))]
                             {
                                 unsafe {
@@ -835,32 +955,49 @@ impl SortedWritesTable {
                                     assert_eq!(read_handle.get_row_unchecked(cur_row), row);
                                 }
                             }
-                            debug_assert_eq!(_actual_shard, shard_id);
                             match shard.entry(
-                                hc,
+                                hash.probe().raw(),
                                 // SAFETY: `ent` must point to a valid row
                                 |ent| unsafe {
-                                    ent.hashcode == hc as HashCode
+                                    ent.hash == hash
                                         && &read_handle.get_row_unchecked(ent.row)[0..n_keys] == key
                                 },
-                                TableEntry::hashcode,
+                                TableEntry::raw_probe_hash,
                             ) {
                                 Entry::Occupied(mut occ) => {
                                     // SAFETY: `occ` must point to a valid row: we only insert valid rows
                                     // into the map.
-                                    let cur = unsafe { read_handle.get_row_unchecked(occ.get().row) };
+                                    let old_row = occ.get().row;
+                                    let merged = {
+                                        let cur =
+                                            unsafe { read_handle.get_row_unchecked(old_row) };
+                                        (merge)(&mut exec_state, cur, row, &mut scratch)
+                                    };
 
                                     // SAFETY: The safety requirements of
-                                    // `set_stale_shared` are that there are no
-                                    // concurrent accesses to `row`. We have
-                                    // exclusive access to any row whose hash matches this
-                                    // shard.
-                                    if (self.merge)(&mut exec_state, cur, row, &mut scratch) {
+                                    // `replace_row_shared` and `set_stale_shared`
+                                    // are that there are no concurrent accesses
+                                    // to either row. `cur_row` is a completed,
+                                    // uniquely reserved write that has not yet
+                                    // been published, and we have exclusive
+                                    // access to every existing row whose hash
+                                    // maps to this shard.
+                                    if merged {
+                                        debug_assert_eq!(
+                                            &scratch[0..n_keys],
+                                            key,
+                                            "merge functions must preserve table keys"
+                                        );
+                                        checker.check_local(&scratch);
                                         unsafe {
-                                            let _was_stale = read_handle.set_stale_shared(occ.get().row);
-                                            debug_assert!(!_was_stale);
+                                            read_handle.replace_row_shared(cur_row, &scratch);
                                         }
                                         occ.get_mut().row = cur_row;
+                                        unsafe {
+                                            let _was_stale =
+                                                read_handle.set_stale_shared(old_row);
+                                            debug_assert!(!_was_stale);
+                                        }
                                         changed = true;
                                     } else {
                                         // Mark the new row as stale: we didn't end up needing it.
@@ -873,9 +1010,10 @@ impl SortedWritesTable {
                                     scratch.clear();
                                 }
                                 Entry::Vacant(v) => {
+                                    checker.check_local(row);
                                     changed = true;
                                     v.insert(TableEntry {
-                                        hashcode: hc as HashCode,
+                                        hash,
                                         row: cur_row,
                                     });
                                 }
@@ -884,49 +1022,44 @@ impl SortedWritesTable {
                             cur_row = cur_row.inc();
                         }
                         staged.clear();
-                    }};
-                }
-                // Phase 1: process all incoming updates:
-                // * Add new values to `staged`
-                // * Removing entries in `shard` and mark them as stale in
-                // `data` if they will be overwritten.
-                while let Some(buf) = queue.pop() {
-                    // We create a read_handle once per batch to avoid blocking
-                    // too many threads if someone needs to resize the row
-                    // writer.
-                    for row in buf.non_stale() {
-                        staged.insert(row, |cur, new, out| {
-                            (self.merge)(&mut exec_state, cur, new, out)
-                        });
-                        if staged.len() >= BATCH_SIZE {
-                            flush_staged_outputs!();
-                        }
+                    }
+                }};
+            }
+            // Phase 1: process all incoming updates:
+            // * Coalesce rows with the same key in a bounded temporary table.
+            // * Copy the staged rows to the shared row buffer in one
+            //   reservation.
+            // * Apply each live row to the exclusively owned destination
+            //   shard in `flush_insert_batch`.
+            for buf in &buffers {
+                for (hash, row) in buf.rows_hashed() {
+                    staged.insert_hashed(hash, row, |cur, new, out| {
+                        (merge)(&mut exec_state, cur, new, out)
+                    });
+                    if staged.physical_len() >= PARALLEL_INSERT_BATCH_SIZE {
+                        flush_insert_batch!();
                     }
                 }
-                flush_staged_outputs!();
-                (checker, marked_stale, changed)
-            })
-            .collect_vec_list();
+            }
+            flush_insert_batch!();
+            (checker, marked_stale, changed)
+        });
         self.data.data = row_writer.finish();
         // Now we just need to reset our invariants.
 
         // Confirm none of the writes violated sort order and update the
         // `offsets` vector.
-        let checker = C::check_global(pending_adds.iter().flatten().map(|(checker, _, _)| checker));
+        let checker = SortChecker::check_global(pending_adds.iter().map(|(checker, _, _)| checker));
         checker.update_offsets(next_offset, &mut self.offsets);
 
         // Update the staleness counters.
         self.data.stale_rows += pending_adds
             .iter()
-            .flatten()
             .map(|(_, stale, _)| *stale)
             .sum::<usize>();
 
         // Register any changes.
-        pending_adds
-            .iter()
-            .flatten()
-            .any(|(_, _, changed)| *changed)
+        pending_adds.iter().any(|(_, _, changed)| *changed)
     }
 
     fn binary_search_sort_val(&self, val: Value) -> Result<(RowId, RowId), RowId> {
@@ -960,20 +1093,33 @@ impl SortedWritesTable {
         self.get_if(cs, row).is_some()
     }
 
+    fn eval_constraints(cs: &[Constraint], row: &[Value]) -> bool {
+        cs.iter().all(|constraint| match constraint {
+            Constraint::Eq { l_col, r_col } => row[l_col.index()] == row[r_col.index()],
+            Constraint::EqConst { col, val } => row[col.index()] == *val,
+            Constraint::LtConst { col, val } => row[col.index()] < *val,
+            Constraint::GtConst { col, val } => row[col.index()] > *val,
+            Constraint::LeConst { col, val } => row[col.index()] <= *val,
+            Constraint::GeConst { col, val } => row[col.index()] >= *val,
+        })
+    }
+
+    unsafe fn get_if_unchecked(&self, cs: &[Constraint], row: RowId) -> Option<&[Value]> {
+        let row = unsafe { self.data.get_row_unchecked(row) }?;
+        if Self::eval_constraints(cs, row) {
+            Some(row)
+        } else {
+            None
+        }
+    }
+
     fn get_if(&self, cs: &[Constraint], row: RowId) -> Option<&[Value]> {
         let row = self.data.get_row(row)?;
-        let mut res = true;
-        for constraint in cs {
-            match constraint {
-                Constraint::Eq { l_col, r_col } => res &= row[l_col.index()] == row[r_col.index()],
-                Constraint::EqConst { col, val } => res &= row[col.index()] == *val,
-                Constraint::LtConst { col, val } => res &= row[col.index()] < *val,
-                Constraint::GtConst { col, val } => res &= row[col.index()] > *val,
-                Constraint::LeConst { col, val } => res &= row[col.index()] <= *val,
-                Constraint::GeConst { col, val } => res &= row[col.index()] >= *val,
-            }
+        if Self::eval_constraints(cs, row) {
+            Some(row)
+        } else {
+            None
         }
-        if res { Some(row) } else { None }
     }
 
     fn maybe_rehash(&mut self) {
@@ -987,192 +1133,160 @@ impl SortedWritesTable {
             self.rehash();
         }
     }
+    /// Remove stale rows while preserving the order of the live rows.
+    ///
+    /// A live row's new ID is its rank: the number of live rows strictly before
+    /// it in the old buffer. We compute this mapping in 64-row blocks, storing
+    /// `(live, base)` in `ranks[block]`. Bit `i` of `live` is set exactly when old
+    /// row `block * 64 + i` is live; `base` is the total number of live rows in
+    /// earlier blocks. Thus a row's rank is `base` plus the population count of
+    /// the bits below its bit. The same formula maps old timestamp boundaries
+    /// to new boundaries, even when the row at a boundary is stale.
+    ///
+    /// The passes below first build the bitmaps in parallel, then compute block
+    /// bases and remap timestamp boundaries serially. Next, workers copy live
+    /// rows into scratch in order within each block. A block owns the output
+    /// range `[base, base + live.count_ones())`, so writes cannot overlap and
+    /// global row order is preserved regardless of which worker finishes first.
+    /// Finally, workers remap hash-entry row IDs by shard using the same ranks;
+    /// keys, hashes, and bucket positions stay unchanged. Each parallel pass
+    /// joins its workers before the next pass begins. We then swap in scratch
+    /// as the new row buffer and reset the stale-row count.
     fn parallel_rehash(&mut self) {
-        use rayon::prelude::*;
-        // Parallel rehashes go "hash-first" rather than "rows-first".
-        //
-        // We iterate over each shard and then write out new contents to a fresh row, in parallel.
-        let Some(sort_by) = self.sort_by else {
-            // Just do a serial rehash for now. We currently do not have a use-case for parallel
-            // compaction of unsorted tables.
-            //
-            // Implementing parallel compaction for an unsorted table is much easier: each shard
-            // can write to a contiguous chunk of the `scratch` buffer, with the offsets being
-            // pre-chunked based on the size of each shard.
-            self.rehash();
-            return;
-        };
         self.generation = self.generation.inc();
-        assert!(!self.offsets.is_empty());
-        struct TimestampStats {
-            value: Value,
-            count: usize,
-            histogram: Pooled<DenseIdMap<ShardId, usize>>,
-        }
-        impl Default for TimestampStats {
-            fn default() -> TimestampStats {
-                TimestampStats {
-                    value: Value::stale(),
-                    count: 0,
-                    histogram: with_pool_set(|ps| ps.get()),
-                }
+        // 1. Scan the old rows in parallel. Unused bits in the final, partial
+        // block stay zero so they contribute neither ranks nor output rows.
+        let data = &self.data.data;
+        let mut ranks = vec![(0u64, RowId::new(0)); data.len().div_ceil(64)];
+        parallel::for_each_mut(&mut ranks, |block, (live, _)| {
+            let start = block * 64;
+            let mut bitmap = 0u64;
+            for old in start..(start + 64).min(data.len()) {
+                let is_live = !data.get_row(RowId::from_usize(old))[0].is_stale();
+                bitmap |= u64::from(is_live) << (old - start);
             }
-        }
-        let mut results = Vec::<TimestampStats>::with_capacity(self.offsets.len());
-        results.resize_with(self.offsets.len() - 1, Default::default);
-        // Use a macro rather than a lambda to avoid borrow issues.
-        macro_rules! compute_hist {
-            ($start_val: expr, $start_row: expr, $end_row: expr) => {{
-                let mut histogram: Pooled<DenseIdMap<ShardId, usize>> =
-                    with_pool_set(|ps| ps.get());
-                let mut cur_row = $start_row;
-                let mut count = 0;
-                while cur_row < $end_row {
-                    if let Some(row) = self.data.get_row(cur_row) {
-                        count += 1;
-                        let (shard, _) = hash_code(self.hash.shard_data(), row, self.n_keys);
-                        *histogram.get_or_default(shard) += 1;
-                    }
-                    cur_row = cur_row.inc();
-                }
-                TimestampStats {
-                    value: $start_val,
-                    count,
-                    histogram,
-                }
-            }};
-        }
-        let mut last: TimestampStats = Default::default();
-        rayon::join(
-            || {
-                // This closure handles computing all timestamps but the last one.
-                self.offsets
-                    .windows(2)
-                    .zip(results.iter_mut())
-                    .par_bridge()
-                    .for_each(|(xs, res)| {
-                        let [(start_val, start_row), (_, end_row)] = xs else {
-                            unreachable!()
-                        };
-                        *res = compute_hist!(*start_val, *start_row, *end_row);
-                    })
-            },
-            || {
-                // And here we handle the final one.
-                let (start_val, start_row) = self.offsets.last().unwrap();
-                let end_row = self.data.next_row();
-                last = compute_hist!(*start_val, *start_row, end_row);
-            },
-        );
-        results.push(last);
-        // Now we need to compute cumulative statistics on the row layouts here.
-        // We do this serially a we currently don't have a ton of use for cases with thousands
-        // of timestamps or more. There are well-known parallel algorithms for computing these
-        // cumulative statistics in parallel, but they aren't currently all that well-suited
-        // for rayon at the moment.
-        let mut prev_count = 0;
-        self.offsets.clear();
-        for stats in results.iter_mut() {
-            if stats.count == 0 {
-                continue;
-            }
-            self.offsets
-                .push((stats.value, RowId::from_usize(prev_count)));
-            let mut inner = prev_count;
-            for (_, count) in stats.histogram.iter_mut() {
-                // Each entry in the histogram now points to the start row for that shard's
-                // rows for a given timestamp.
-                let tmp = *count;
-                *count = inner;
-                inner += tmp;
-            }
-            prev_count += stats.count;
-            debug_assert_eq!(inner, prev_count)
-        }
+            *live = bitmap;
+        });
 
-        // Now the part with some unsafe code.
-        // We will iterate over each shard and use the statistics in `results` to guide where
-        // each row will go.
-        //
-        // This involves doing unsynchronized writes to the table (ptr::copy_nonoverlapping)
-        // followed by a set_len. The safety of these operations relies on the fact that:
-        // * No one grabs a reference to the interior of `scratch` until these operations have
-        //   finished.
-        // * `scratch` does not overlap `data`.
-        // * The sharding function completely partitions the set of objects in the table: one
-        //   shard's writes will never stomp on those of another.
+        // 2. Take an exclusive prefix sum of the block populations. This gives
+        // each block its output base and computes the total output size.
+        let mut live_rows = 0;
+        for (live, base) in &mut ranks {
+            *base = RowId::from_usize(live_rows);
+            live_rows += live.count_ones() as usize;
+        }
+        debug_assert_eq!(live_rows, data.len() - self.data.stale_rows);
 
+        // 3. Map each old timestamp range [start, end) to
+        // [rank_before(start), rank_before(end)). Equal ranks mean the range
+        // contains no live rows, so omit it. This work is linear in the number
+        // of distinct timestamps, independent of the number of shards and of
+        // the numeric timestamp range.
+        let rank_before = |old: usize| {
+            if old == data.len() {
+                return live_rows;
+            }
+            let (live, base) = ranks[old / 64];
+            let preceding = (1u64 << (old % 64)) - 1;
+            base.index() + (live & preceding).count_ones() as usize
+        };
+        let mut write = 0;
+        for read in 0..self.offsets.len() {
+            let (timestamp, old_start) = self.offsets[read];
+            let old_end = self
+                .offsets
+                .get(read + 1)
+                .map_or(data.len(), |(_, row)| row.index());
+            let new_start = rank_before(old_start.index());
+            if rank_before(old_end) > new_start {
+                self.offsets[write] = (timestamp, RowId::from_usize(new_start));
+                write += 1;
+            }
+        }
+        self.offsets.truncate(write);
+
+        // 4. Copy from the unchanged source into the disjoint output ranges.
+        // Visiting the lowest remaining set bit emits live rows in old order
+        // without testing stale rows again.
         self.data.scratch.clear();
-        self.data.scratch.reserve(prev_count);
-        self.hash
-            .mut_shards()
-            .par_iter_mut()
-            .with_max_len(1)
-            .enumerate()
-            .for_each(|(shard_id, shard)| {
-                let shard_id = ShardId::from_usize(shard_id);
-                let scratch_ptr = self.data.scratch.raw_rows();
-                let mut progress =
-                    HashMap::<Value /* timestamp */, RowId /* next row */>::default();
-                progress.reserve(results.len());
-                for stats in &results {
-                    let Some(start) = stats.histogram.get(shard_id) else {
-                        continue;
-                    };
-                    progress.insert(stats.value, RowId::from_usize(*start));
+        self.data.scratch.reserve(live_rows);
+        let scratch_ptr = self.data.scratch.raw_rows() as usize;
+        let n_columns = self.n_columns;
+        parallel::for_each_mut(&mut ranks, |block, (live, base)| {
+            let mut remaining = *live;
+            let mut next = base.index();
+            while remaining != 0 {
+                let offset = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let row = data.get_row(RowId::from_usize(block * 64 + offset));
+                // SAFETY: the prefix sum assigns each block a disjoint output
+                // range with exactly as many rows as its bitmap has set bits.
+                // scratch is reserved for the sum of these counts, does not
+                // overlap data, and is not borrowed until all workers finish.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr(),
+                        (scratch_ptr as *mut Value).add(next * n_columns),
+                        n_columns,
+                    );
                 }
-                for TableEntry { row: row_id, .. } in shard.iter_mut() {
-                    let row = self
-                        .data
-                        .get_row(*row_id)
-                        .expect("shard should not map to a stale value");
-                    let val = row[sort_by.index()];
-                    let next = progress[&val];
-                    // SAFETY: see above longer comment.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            row.as_ptr(),
-                            scratch_ptr.add(next.index() * self.n_columns) as *mut Value,
-                            self.n_columns,
-                        )
-                    }
-                    *row_id = next;
-                    progress.insert(val, next.inc());
-                }
-            });
-        // SAFETY: see above longer comment.
-        unsafe { self.data.scratch.set_len(prev_count) };
+                next += 1;
+            }
+        });
+        // SAFETY: all live_rows rows were initialized by the joined workers.
+        unsafe { self.data.scratch.set_len(live_rows) };
+
+        // 5. Remap each hash entry to the position where its row was copied.
+        // Shards can be updated independently; keys, hashes, and buckets are
+        // unchanged, so this needs no hashing or probing.
+        parallel::for_each_mut(self.hash.mut_shards(), |_, shard| {
+            for entry in shard.iter_mut() {
+                let old = entry.row.index();
+                let (live, base) = ranks[old / 64];
+                let bit = 1u64 << (old % 64);
+                debug_assert_ne!(live & bit, 0, "hash entry mapped to a stale row");
+                entry.row =
+                    RowId::from_usize(base.index() + (live & (bit - 1)).count_ones() as usize);
+            }
+        });
         mem::swap(&mut self.data.data, &mut self.data.scratch);
         self.data.stale_rows = 0;
     }
+
     fn rehash_impl(
-        sort_by: Option<ColumnId>,
-        n_keys: usize,
+        sort_by: ColumnId,
         rows: &mut Rows,
         offsets: &mut Vec<(Value, RowId)>,
         hash: &mut ShardedHashTable<TableEntry>,
     ) {
-        if let Some(sort_by) = sort_by {
-            offsets.clear();
-            rows.remove_stale(|row, old, new| {
-                let stale_entry = get_entry_mut(row, n_keys, hash, |x| x == old)
-                    .expect("non-stale entry not mapped in hash");
-                *stale_entry = new;
-                let sort_col = row[sort_by.index()];
-                if let Some((max, _)) = offsets.last() {
-                    if sort_col > *max {
-                        offsets.push((sort_col, new));
-                    }
-                } else {
-                    offsets.push((sort_col, new));
-                }
-            })
-        } else {
-            rows.remove_stale(|row, old, new| {
-                let stale_entry = get_entry_mut(row, n_keys, hash, |x| x == old)
-                    .expect("non-stale entry not mapped in hash");
-                *stale_entry = new;
-            })
+        // Stable compaction maps an old row id to the number of live rows
+        // preceding it. Keep that rank in 64-row blocks instead of probing the
+        // key hash table again for every retained row. A block takes 16 bytes,
+        // versus 256 bytes for a dense old-to-new RowId map.
+        let mut ranks = vec![(0u64, RowId::new(0)); rows.data.len().div_ceil(64)];
+        offsets.clear();
+        rows.remove_stale(|row, old, new| {
+            let (live, base) = &mut ranks[old.index() / 64];
+            if *live == 0 {
+                *base = new;
+            }
+            *live |= 1u64 << (old.index() % 64);
+            let sort_col = row[sort_by.index()];
+            if offsets.last().is_none_or(|(max, _)| sort_col > *max) {
+                offsets.push((sort_col, new));
+            }
+        });
+        // Keys and hashes are unchanged, so the existing buckets remain valid.
+        // Visiting them directly avoids recomputing key hashes and random probes.
+        for shard in hash.mut_shards() {
+            for entry in shard.iter_mut() {
+                let old = entry.row.index();
+                let (live, base) = ranks[old / 64];
+                let bit = 1u64 << (old % 64);
+                debug_assert_ne!(live & bit, 0, "hash entry mapped to a stale row");
+                entry.row =
+                    RowId::from_usize(base.index() + (live & (bit - 1)).count_ones() as usize);
+            }
         }
     }
 
@@ -1180,7 +1294,6 @@ impl SortedWritesTable {
         self.generation = self.generation.inc();
         Self::rehash_impl(
             self.sort_by,
-            self.n_keys,
             &mut self.data,
             &mut self.offsets,
             &mut self.hash,
@@ -1194,44 +1307,65 @@ fn get_entry(
     table: &ShardedHashTable<TableEntry>,
     test: impl Fn(RowId) -> bool,
 ) -> Option<RowId> {
-    let (shard, hash) = hash_code(table.shard_data(), row, n_keys);
+    let hash = shard_hash(table.shard_data(), row, n_keys);
     table
-        .get_shard(shard)
-        .find(hash, |ent| {
-            ent.hashcode == hash as HashCode && test(ent.row)
+        .get_shard(hash.shard)
+        .find(hash.compact.probe().raw(), |ent| {
+            ent.hash == hash.compact && test(ent.row)
         })
         .map(|ent| ent.row)
 }
 
-fn get_entry_mut<'a>(
-    row: &[Value],
-    n_keys: usize,
-    table: &'a mut ShardedHashTable<TableEntry>,
-    test: impl Fn(RowId) -> bool,
-) -> Option<&'a mut RowId> {
-    let (shard, hash) = hash_code(table.shard_data(), row, n_keys);
-    table.mut_shards()[shard.index()]
-        .find_mut(hash, |ent| {
-            ent.hashcode == hash as HashCode && test(ent.row)
-        })
-        .map(|ent| &mut ent.row)
-}
-
-fn hash_code(shard_data: ShardData, row: &[Value], n_keys: usize) -> (ShardId, u64) {
+fn shard_hash(shard_data: ShardData, row: &[Value], n_keys: usize) -> ShardHash {
     let mut hasher = FxHasher::default();
     for val in &row[0..n_keys] {
         hasher.write_usize(val.index());
     }
-    let full_code = hasher.finish();
-    // We keep this cast here to allow for experimenting with HashCode=u32.
-    #[allow(clippy::unnecessary_cast)]
-    (shard_data.shard_id(full_code), full_code as HashCode as u64)
+    ShardHash::from_full(shard_data, FullHash(hasher.finish()))
+}
+
+fn update_sort_offsets(
+    sort_by: ColumnId,
+    row: &[Value],
+    row_id: RowId,
+    offsets: &mut Vec<(Value, RowId)>,
+) {
+    let sort_val = row[sort_by.index()];
+    if let Some(largest) = offsets.last().map(|(value, _)| *value) {
+        assert!(
+            sort_val >= largest,
+            "inserting row that violates sort order ({sort_val:?} vs. {largest:?})"
+        );
+        if sort_val > largest {
+            offsets.push((sort_val, row_id));
+        }
+    } else {
+        offsets.push((sort_val, row_id));
+    }
+}
+
+fn drain_queue<T>(queue: &SegQueue<T>) -> Vec<T> {
+    let mut drained = Vec::new();
+    while let Some(item) = queue.pop() {
+        drained.push(item);
+    }
+    drained
+}
+
+/// # Safety
+/// The caller must ensure exclusive access to every row in `rows`.
+unsafe fn mark_rows_stale(data: &RowBuffer, rows: &[RowId]) {
+    for row in rows {
+        let was_stale = unsafe { data.set_stale_shared(*row) };
+        debug_assert!(!was_stale);
+    }
 }
 
 /// A simple struct for packaging up pending mutations to a `SortedWritesTable`.
 struct PendingState {
-    pending_rows: DenseIdMap<ShardId, SegQueue<RowBuffer>>,
-    pending_removals: DenseIdMap<ShardId, SegQueue<ArbitraryRowBuffer>>,
+    pending_rows: DenseIdMap<ShardId, SegQueue<HashedRowBuffer>>,
+    pending_removals: DenseIdMap<ShardId, SegQueue<HashedRowBuffer>>,
+    pending_known_removals: DenseIdMap<ShardId, SegQueue<Vec<KnownRemoval>>>,
     total_removals: AtomicUsize,
     total_rows: AtomicUsize,
 }
@@ -1241,14 +1375,17 @@ impl PendingState {
         let n_shards = shard_data.n_shards();
         let mut pending_rows = DenseIdMap::with_capacity(n_shards);
         let mut pending_removals = DenseIdMap::with_capacity(n_shards);
+        let mut pending_known_removals = DenseIdMap::with_capacity(n_shards);
         for i in 0..n_shards {
             pending_rows.insert(ShardId::from_usize(i), SegQueue::default());
             pending_removals.insert(ShardId::from_usize(i), SegQueue::default());
+            pending_known_removals.insert(ShardId::from_usize(i), SegQueue::default());
         }
 
         PendingState {
             pending_rows,
             pending_removals,
+            pending_known_removals,
             total_removals: AtomicUsize::new(0),
             total_rows: AtomicUsize::new(0),
         }
@@ -1261,6 +1398,12 @@ impl PendingState {
         for (_, queue) in self.pending_removals.iter() {
             while queue.pop().is_some() {}
         }
+
+        for (_, queue) in self.pending_known_removals.iter() {
+            while queue.pop().is_some() {}
+        }
+        self.total_rows.store(0, Ordering::Relaxed);
+        self.total_removals.store(0, Ordering::Relaxed);
     }
 
     /// This is only really used in debugging, but it's annoying enough to write
@@ -1271,6 +1414,7 @@ impl PendingState {
     fn deep_copy(&self) -> PendingState {
         let mut pending_rows = DenseIdMap::new();
         let mut pending_removals = DenseIdMap::new();
+        let mut pending_known_removals = DenseIdMap::new();
         fn drain_queue<T>(queue: &SegQueue<T>) -> Vec<T> {
             let mut res = Vec::new();
             while let Some(x) = queue.pop() {
@@ -1298,40 +1442,24 @@ impl PendingState {
             pending_removals.insert(shard, new_queue);
         }
 
+        for (shard, queue) in self.pending_known_removals.iter() {
+            let contents = drain_queue(queue);
+            let new_queue = SegQueue::default();
+            for x in contents {
+                new_queue.push(x.clone());
+                queue.push(x);
+            }
+            pending_known_removals.insert(shard, new_queue);
+        }
+
         PendingState {
             pending_rows,
             pending_removals,
+            pending_known_removals,
             total_removals: AtomicUsize::new(self.total_removals.load(Ordering::Acquire)),
             total_rows: AtomicUsize::new(self.total_rows.load(Ordering::Acquire)),
         }
     }
-}
-
-/// A trait that encapsulates the logic of potentially checking that written
-/// columns appear in sorted order.
-///
-/// For rows that are sorted by a column, an OrderingChecker asserts that all
-/// new rows have the same value in that column, and that the column is greater
-/// than or equal to the column value coming in. For rows not sorted, these
-/// checks become no-ops.
-trait OrderingChecker: Clone + Send + Sync {
-    /// Check any invariants locally, updating the state of the checker when
-    /// doing so.
-    fn check_local(&mut self, row: &[Value]);
-    /// Combine the states of multiple checkers, returning a new checker with
-    /// all information assimilated. This is the checker that is suitable for
-    /// calling `update_offsets` with.
-    fn check_global<'a>(checkers: impl Iterator<Item = &'a Self>) -> Self
-    where
-        Self: 'a;
-    /// Update the sorted offset vector with the current state of the checker.
-    fn update_offsets(&self, start: RowId, offsets: &mut Vec<(Value, RowId)>);
-}
-
-impl OrderingChecker for () {
-    fn check_local(&mut self, _: &[Value]) {}
-    fn check_global<'a>(_: impl Iterator<Item = &'a ()>) {}
-    fn update_offsets(&self, _: RowId, _: &mut Vec<(Value, RowId)>) {}
 }
 
 #[derive(Copy, Clone)]
@@ -1341,7 +1469,7 @@ struct SortChecker {
     current: Option<Value>,
 }
 
-impl OrderingChecker for SortChecker {
+impl SortChecker {
     fn check_local(&mut self, row: &[Value]) {
         let val = row[self.col.index()];
         if let Some(cur) = self.current {
@@ -1358,13 +1486,9 @@ impl OrderingChecker for SortChecker {
     }
 
     fn check_global<'a>(mut checkers: impl Iterator<Item = &'a Self>) -> Self {
-        let Some(start) = checkers.next() else {
-            return SortChecker {
-                col: ColumnId::new(!0),
-                baseline: None,
-                current: None,
-            };
-        };
+        let start = checkers
+            .next()
+            .expect("a table must have at least one shard");
         let mut expected = start.current;
         for checker in checkers {
             assert_eq!(checker.baseline, start.baseline);
@@ -1402,119 +1526,138 @@ impl OrderingChecker for SortChecker {
     }
 }
 
-/// A type similar to a SortedWritesTable used to buffer outputs. The main thing
-/// that StagedOutputs handles is running the merge function for a table on
-/// multiple updates to the same key that show up in the same round of
-/// insertions.
-struct StagedOutputs {
-    shard_data: ShardData,
+/// A bounded, cached-hash coalescer for pending insertion rows.
+///
+/// Multiple rows with the same key are merged before the surviving value is
+/// combined with the destination table's current value. Physical rows and
+/// their compact hash fingerprints stay aligned, including stale intermediate
+/// merge outputs.
+struct CoalescedInsertBatch {
     n_keys: usize,
-    hash: Pooled<HashTable<TableEntry>>,
+    by_key: Pooled<HashTable<TableEntry>>,
     rows: RowBuffer,
+    row_hashes: Vec<CompactHash>,
     n_stale: usize,
     scratch: Pooled<Vec<Value>>,
 }
 
-impl StagedOutputs {
-    fn rows(&self) -> impl Iterator<Item = &[Value]> {
-        self.rows.non_stale()
+impl CoalescedInsertBatch {
+    fn rows_hashed(&self) -> impl Iterator<Item = (CompactHash, &[Value])> {
+        debug_assert_eq!(self.row_hashes.len(), self.rows.len());
+        self.row_hashes.iter().copied().zip(self.rows.iter())
     }
+
     fn new(n_keys: usize, n_cols: usize, capacity: usize) -> Self {
-        let mut res = with_pool_set(|ps| StagedOutputs {
-            shard_data: ShardData::new(1),
+        let mut res = with_pool_set(|ps| CoalescedInsertBatch {
             n_keys,
-            n_stale: 0,
-            hash: ps.get(),
+            by_key: ps.get(),
             rows: RowBuffer::new(n_cols),
+            row_hashes: Vec::with_capacity(capacity),
+            n_stale: 0,
             scratch: ps.get(),
         });
-        res.hash.reserve(capacity, TableEntry::hashcode);
+        res.by_key
+            .reserve(capacity, |entry| coalesced_hash(entry.hash));
         res.rows.reserve(capacity);
         res
     }
+
     fn clear(&mut self) {
-        self.hash.clear();
+        self.by_key.clear();
         self.rows.clear();
+        self.row_hashes.clear();
         self.n_stale = 0;
     }
-    fn len(&self) -> usize {
-        self.rows.len() - self.n_stale
+
+    fn is_empty(&self) -> bool {
+        self.rows.len() == 0
     }
 
-    fn insert(
+    fn physical_len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn insert_hashed(
         &mut self,
+        hash: CompactHash,
         row: &[Value],
         mut merge_fn: impl FnMut(&[Value], &[Value], &mut Vec<Value>) -> bool,
     ) {
-        if row[0].is_stale() {
+        if row.first().is_some_and(Value::is_stale) {
             return;
         }
+
+        debug_assert_eq!(self.row_hashes.len(), self.rows.len());
         use hashbrown::hash_table::Entry;
-        let (_, hc) = hash_code(self.shard_data, row, self.n_keys);
-        let entry = self.hash.entry(
-            hc,
-            |te| {
-                te.hashcode() == hc
-                    && self.rows.get_row(te.row)[0..self.n_keys] == row[0..self.n_keys]
+        let entry = self.by_key.entry(
+            coalesced_hash(hash),
+            |entry| {
+                entry.hash == hash
+                    && self.rows.get_row(entry.row)[0..self.n_keys] == row[0..self.n_keys]
             },
-            TableEntry::hashcode,
+            |entry| coalesced_hash(entry.hash),
         );
         match entry {
-            Entry::Occupied(mut occupied_entry) => {
-                let cur = self.rows.get_row(occupied_entry.get().row);
+            Entry::Occupied(mut occupied) => {
+                let cur = self.rows.get_row(occupied.get().row);
                 if merge_fn(cur, row, &mut self.scratch) {
+                    debug_assert_eq!(
+                        &self.scratch[0..self.n_keys],
+                        &row[0..self.n_keys],
+                        "merge functions must preserve table keys"
+                    );
                     let new = self.rows.add_row(&self.scratch);
-                    self.rows.set_stale(occupied_entry.get().row);
+                    self.row_hashes.push(hash);
+                    self.rows.set_stale(occupied.get().row);
                     self.n_stale += 1;
-                    occupied_entry.get_mut().row = new;
+                    occupied.get_mut().row = new;
                 }
                 self.scratch.clear();
             }
-            Entry::Vacant(vacant_entry) => {
+            Entry::Vacant(vacant) => {
                 let next = self.rows.add_row(row);
-                vacant_entry.insert(TableEntry {
-                    hashcode: hc as _,
-                    row: next,
-                });
+                self.row_hashes.push(hash);
+                vacant.insert(TableEntry { hash, row: next });
             }
         }
+        debug_assert_eq!(self.row_hashes.len(), self.rows.len());
     }
 
-    /// Write the contents of the staged outputs to the given writer, returning
-    /// the initial RowId of the new output.
-    fn write_output(&self, output: &ParallelRowBufWriter) -> RowId {
-        let n_rows = self.rows.len() - self.n_stale;
-        let n_vals = n_rows * self.rows.arity();
-        output.write_raw_values(
-            WithExactSize {
-                iter: self.rows.non_stale().flatten().copied(),
-                size: n_vals,
-            },
-            n_rows,
-        )
+    /// Append all physical rows, returning the first RowId and stale count.
+    fn write_output(&self, output: &ParallelRowBufWriter) -> (RowId, usize) {
+        debug_assert_eq!(self.row_hashes.len(), self.rows.len());
+        (output.append_contents(&self.rows), self.n_stale)
     }
 }
 
-/// A simple type used to attach a known size to an arbitrary iterator.
-struct WithExactSize<I> {
-    iter: I,
-    size: usize,
-}
-
-impl<I: Iterator> Iterator for WithExactSize<I> {
-    type Item = I::Item;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.iter.next()
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.iter.size_hint()
-    }
-}
-
-impl<I: Iterator> ExactSizeIterator for WithExactSize<I> {
-    fn len(&self) -> usize {
-        self.size
-    }
+/// Mix a row's cached fingerprint for the temporary coalescing table.
+///
+/// `CoalescedInsertBatch::by_key` merges repeated keys within a batch before
+/// they reach the destination table. Reusing the cached fingerprint avoids
+/// hashing each row's key columns again, but both tables select their initial
+/// buckets from the hash's low bits. If batching groups rows by those bits,
+/// distinct keys can crowd the same temporary buckets and lengthen probes.
+///
+/// This was the motivation in the former cache-partitioned mutation buffers:
+/// bits 0..11 selected a bucket within a destination cache window, and bits
+/// 11..17 selected a partition of windows to process together for locality.
+/// Every row in a partition therefore shared bits 11..17. Using those hashes
+/// directly in the smaller coalescing table restricted its initial buckets
+/// wherever its bucket mask overlapped the fixed bits. Shifting by 17 and
+/// XORing folds bits above that partition selector into the low bucket bits,
+/// allowing the temporary table to spread those keys across more buckets.
+/// For example, fingerprints `0` and `1 << 17` have identical low 17 bits;
+/// after mixing, the latter is `(1 << 17) | 1`, so their lowest bit differs.
+///
+/// Current mutation buffers group rows by physical shard, without that cache
+/// partitioning. The mixer remains as a cheap bucket-distribution heuristic;
+/// whether it helps with the current buffers needs separate measurement.
+/// The shift is consequently not a buffer-layout requirement. Only the
+/// temporary lookup hash changes: the cached fingerprint stays unchanged for
+/// destination-table probes, and actual key comparisons establish equality.
+#[inline]
+fn coalesced_hash(hash: CompactHash) -> u64 {
+    const MIX_SHIFT: u32 = 17;
+    let probe_hash = hash.probe().raw();
+    probe_hash ^ probe_hash.wrapping_shr(MIX_SHIFT)
 }

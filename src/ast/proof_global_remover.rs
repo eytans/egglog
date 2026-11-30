@@ -37,13 +37,13 @@ fn resolved_var_to_call(var: &ResolvedVar) -> ResolvedCall {
         var.is_global_ref,
         "resolved_var_to_call called on non-global var"
     );
-    ResolvedCall::Func(FuncType {
+    ResolvedCall::Func(Arc::new(FuncType {
         name: var.name.clone(),
         subtype: FunctionSubtype::Constructor,
         input: vec![],
         output: var.sort.clone(),
         has_default: false,
-    })
+    }))
 }
 
 /// TODO (yz) it would be better to implement replace_global_var
@@ -76,13 +76,13 @@ fn remove_globals_cmd(cmd: ResolvedNCommand) -> Vec<ResolvedNCommand> {
                     panic!("Global variable {} has non-eq sort {}", name, ty.name());
                 }
 
-                let resolved_call = ResolvedCall::Func(FuncType {
+                let resolved_call = ResolvedCall::Func(Arc::new(FuncType {
                     name: name.name.clone(),
                     subtype: FunctionSubtype::Constructor,
                     input: vec![],
                     output: ty.clone(),
                     has_default: false,
-                });
+                }));
                 let func_decl = ResolvedFunctionDecl {
                     name: name.name,
                     subtype: FunctionSubtype::Constructor,
@@ -90,13 +90,14 @@ fn remove_globals_cmd(cmd: ResolvedNCommand) -> Vec<ResolvedNCommand> {
                         input: vec![],
                         output: ty.name().to_owned(),
                     },
-                    resolved_schema: resolved_call.clone(),
                     merge: None,
                     default: None,
                     cost: None,
                     unextractable: true,
-                    let_binding: true,
+                    internal_hidden: false,
+                    internal_let: true,
                     span: span.clone(),
+                    term_constructor: None,
                 };
                 vec![
                     GenericNCommand::Function(func_decl),
@@ -125,6 +126,9 @@ fn remove_globals_cmd(cmd: ResolvedNCommand) -> Vec<ResolvedNCommand> {
                 ),
                 name: rule.name.clone(),
                 ruleset: rule.ruleset.clone(),
+                eval_mode: rule.eval_mode,
+                no_decomp: rule.no_decomp,
+                include_subsumed: rule.include_subsumed,
             };
             vec![GenericNCommand::NormRule { rule: new_rule }]
         }

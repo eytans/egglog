@@ -18,7 +18,7 @@ use crate::{constraint::grounded_check, *};
 use egglog_ast::generic_ast::{Change, GenericAction, GenericActions, GenericExpr};
 use egglog_ast::span::Span;
 use egglog_ast::util::ListDisplay;
-use typechecking::{FuncType, PrimitiveWithId, TypeError};
+use typechecking::{FuncType, PrimitiveValidator, PrimitiveWithId, TypeError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HeadOrEq<Head> {
@@ -42,7 +42,7 @@ impl<Head> HeadOrEq<Head> {
 
 #[derive(Debug, Clone)]
 pub struct SpecializedPrimitive {
-    primitive: PrimitiveWithId,
+    prim_with_id: PrimitiveWithId,
     input: Vec<ArcSort>,
     output: ArcSort,
 }
@@ -50,7 +50,7 @@ pub struct SpecializedPrimitive {
 impl SpecializedPrimitive {
     /// Get the name of this primitive
     pub fn name(&self) -> &str {
-        self.primitive.0.name()
+        self.prim_with_id.primitive.name()
     }
 
     /// Get the output sort of this primitive
@@ -64,14 +64,37 @@ impl SpecializedPrimitive {
     }
 
     /// Get the external function ID of this primitive
-    pub(crate) fn external_id(&self) -> ExternalFunctionId {
-        self.primitive.1
+    pub(crate) fn external_id(&self, ctx: crate::Context) -> ExternalFunctionId {
+        self.prim_with_id.context_ids[ctx].unwrap_or_else(|| {
+            panic!(
+                "primitive {:?} is not valid in context {ctx:?}",
+                self.prim_with_id.primitive.name()
+            )
+        })
+    }
+
+    /// Get the validator function of this primitive, if any
+    pub fn validator(&self) -> Option<&PrimitiveValidator> {
+        self.prim_with_id.validator.as_ref()
     }
 }
 
 impl PartialEq for SpecializedPrimitive {
     fn eq(&self, other: &Self) -> bool {
-        self.primitive.1 == other.primitive.1
+        // This is the key used when resolved atoms are deduplicated by
+        // `(head, inputs)`. The context-id map identifies the primitive
+        // registration, while the concrete input/output sorts identify the
+        // specialization of generic primitives. The primitive name and
+        // validator are registration metadata, so they are intentionally not
+        // separate key fields.
+        self.prim_with_id.context_ids == other.prim_with_id.context_ids
+            && self.output.name() == other.output.name()
+            && self.input.len() == other.input.len()
+            && self
+                .input
+                .iter()
+                .zip(&other.input)
+                .all(|(a, b)| a.name() == b.name())
     }
 }
 
@@ -79,13 +102,18 @@ impl Eq for SpecializedPrimitive {}
 
 impl Hash for SpecializedPrimitive {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.primitive.1.hash(state);
+        self.prim_with_id.context_ids.hash(state);
+        self.output.name().hash(state);
+        self.input.len().hash(state);
+        for input in &self.input {
+            input.name().hash(state);
+        }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ResolvedCall {
-    Func(FuncType),
+    Func(Arc<FuncType>),
     Primitive(SpecializedPrimitive),
 }
 
@@ -101,19 +129,6 @@ impl ResolvedCall {
         match self {
             ResolvedCall::Func(func) => &func.output,
             ResolvedCall::Primitive(prim) => prim.output(),
-        }
-    }
-
-    /// Gives the types for a term's child with the given resolved call.
-    /// For functions this includes the output sort, for constructors it's just the inputs.
-    pub(crate) fn view_types(&self) -> Vec<ArcSort> {
-        match self {
-            ResolvedCall::Func(func) => {
-                let mut types = func.input.clone();
-                types.push(func.output.clone());
-                types
-            }
-            ResolvedCall::Primitive(prim) => prim.input().to_vec(),
         }
     }
 
@@ -136,34 +151,57 @@ impl ResolvedCall {
         None
     }
 
-    pub fn from_resolution(head: &str, types: &[ArcSort], typeinfo: &TypeInfo) -> ResolvedCall {
-        let mut resolved_call = Vec::with_capacity(1);
+    pub fn from_resolution(
+        head: &str,
+        types: &[ArcSort],
+        typeinfo: &TypeInfo,
+        ctx: crate::Context,
+        span: &Span,
+    ) -> Result<ResolvedCall, TypeError> {
         if let Some(ty) = typeinfo.get_func_type(head) {
             let expected = ty.input.iter().chain(once(&ty.output)).map(|s| s.name());
             let actual = types.iter().map(|s| s.name());
             if expected.eq(actual) {
-                resolved_call.push(ResolvedCall::Func(ty.clone()));
+                return Ok(ResolvedCall::Func(ty.clone()));
             }
         }
 
-        if let Some(primitives) = typeinfo.get_prims(head) {
-            for primitive in primitives {
-                if primitive.accept(types, typeinfo) {
-                    let (out, inp) = types.split_last().unwrap();
-                    resolved_call.push(ResolvedCall::Primitive(SpecializedPrimitive {
-                        primitive: primitive.clone(),
-                        input: inp.to_vec(),
-                        output: out.clone(),
-                    }));
-                }
+        let mut primitives = typeinfo
+            .get_prims(head)
+            .into_iter()
+            .flatten()
+            .filter(|p| p.context_ids[ctx].is_some() && p.accept(types, typeinfo));
+        if let Some(picked) = primitives.next() {
+            // Type inference has already assigned concrete types, so a valid
+            // overload (`+`, `map-empty`, container primitives) leaves exactly
+            // one matching registration. A second match means two registrations
+            // are indistinguishable for this signature and context.
+            if primitives.next().is_some() {
+                return Err(TypeError::AmbiguousPrimitive {
+                    name: head.to_owned(),
+                    ctx,
+                    span: span.clone(),
+                });
             }
+            let (out, inp) = types.split_last().unwrap();
+            return Ok(ResolvedCall::Primitive(SpecializedPrimitive {
+                prim_with_id: picked.clone(),
+                input: inp.to_vec(),
+                output: out.clone(),
+            }));
         }
-        assert!(
-            resolved_call.len() == 1,
-            "Ambiguous resolution for {:?}",
-            head,
-        );
-        resolved_call.pop().unwrap()
+
+        Err(TypeError::UnresolvedPrimitive {
+            name: head.to_owned(),
+            ctx,
+            span: span.clone(),
+        })
+    }
+
+    /// Whether this call is to a `function` table, as opposed to a constructor
+    /// or a primitive.
+    pub(crate) fn is_custom_func(&self) -> bool {
+        matches!(self, ResolvedCall::Func(func) if func.subtype == FunctionSubtype::Custom)
     }
 }
 
@@ -353,10 +391,11 @@ impl Query<StringOrEq, String> {
     pub fn get_constraints(
         &self,
         type_info: &TypeInfo,
+        ctx: crate::Context,
     ) -> Result<Vec<Box<dyn Constraint<AtomTerm, ArcSort>>>, TypeError> {
         let mut constraints = vec![];
         for atom in self.atoms.iter() {
-            constraints.extend(atom.get_constraints(type_info)?.into_iter());
+            constraints.extend(atom.get_constraints(type_info, ctx)?.into_iter());
         }
         Ok(constraints)
     }
@@ -409,7 +448,7 @@ impl std::fmt::Display for Query<ResolvedCall, String> {
                 writeln!(
                     f,
                     "({} {})",
-                    filter.head.primitive.0.name(),
+                    filter.head.prim_with_id.primitive.name(),
                     ListDisplay(&filter.args, " ")
                 )?;
             }
@@ -744,14 +783,13 @@ where
     Head: Clone + Display,
     Leaf: Clone + PartialEq + Eq + Display + Hash,
 {
+    /// Appends atoms in postorder, assigning each call's fresh variable before its children.
     fn to_query(
         &self,
         typeinfo: &TypeInfo,
         fresh_gen: &mut impl FreshGen<Head, Leaf>,
-    ) -> (
-        Vec<GenericAtom<HeadOrEq<Head>, Leaf>>,
-        MappedExpr<Head, Leaf>,
-    );
+        out_atoms: &mut Vec<GenericAtom<HeadOrEq<Head>, Leaf>>,
+    ) -> MappedExpr<Head, Leaf>;
 
     fn to_core_actions<FG: FreshGen<Head, Leaf>>(
         &self,
@@ -769,45 +807,38 @@ where
         &self,
         typeinfo: &TypeInfo,
         fresh_gen: &mut impl FreshGen<Head, Leaf>,
-    ) -> (
-        Vec<GenericAtom<HeadOrEq<Head>, Leaf>>,
-        MappedExpr<Head, Leaf>,
-    )
+        out_atoms: &mut Vec<GenericAtom<HeadOrEq<Head>, Leaf>>,
+    ) -> MappedExpr<Head, Leaf>
     where
         Head: Clone + Display,
         Leaf: Clone + PartialEq + Eq + Display + Hash,
     {
         match self {
-            GenericExpr::Lit(span, lit) => (vec![], GenericExpr::Lit(span.clone(), lit.clone())),
-            GenericExpr::Var(span, v) => (vec![], GenericExpr::Var(span.clone(), v.clone())),
+            GenericExpr::Lit(span, lit) => GenericExpr::Lit(span.clone(), lit.clone()),
+            GenericExpr::Var(span, v) => GenericExpr::Var(span.clone(), v.clone()),
             GenericExpr::Call(span, f, children) => {
                 let fresh = fresh_gen.fresh(f);
-                let mut new_children = vec![];
-                let mut atoms = vec![];
-                let mut child_exprs = vec![];
+                let mut new_children = Vec::with_capacity(children.len() + 1);
+                let mut child_exprs = Vec::with_capacity(children.len());
                 for child in children {
-                    let (child_atoms, child_expr) = child.to_query(typeinfo, fresh_gen);
+                    let child_expr = child.to_query(typeinfo, fresh_gen, out_atoms);
                     let child_atomterm = child_expr.get_corresponding_var_or_lit(typeinfo);
                     new_children.push(child_atomterm);
-                    atoms.extend(child_atoms);
                     child_exprs.push(child_expr);
                 }
                 let args = {
                     new_children.push(GenericAtomTerm::Var(span.clone(), fresh.clone()));
                     new_children
                 };
-                atoms.push(GenericAtom {
+                out_atoms.push(GenericAtom {
                     span: span.clone(),
                     head: HeadOrEq::Head(f.clone()),
                     args,
                 });
-                (
-                    atoms,
-                    GenericExpr::Call(
-                        span.clone(),
-                        CorrespondingVar::new(f.clone(), fresh),
-                        child_exprs,
-                    ),
+                GenericExpr::Call(
+                    span.clone(),
+                    CorrespondingVar::new(f.clone(), fresh),
+                    child_exprs,
                 )
             }
         }
@@ -869,7 +900,6 @@ pub struct GenericCoreRule<HeadQ, HeadA, Leaf> {
     pub head: GenericCoreActions<HeadA, Leaf>,
 }
 
-pub(crate) type CoreRule = GenericCoreRule<StringOrEq, String, String>;
 pub(crate) type ResolvedCoreRule = GenericCoreRule<ResolvedCall, ResolvedCall, ResolvedVar>;
 
 impl<Head1, Head2, Leaf> GenericCoreRule<Head1, Head2, Leaf>
@@ -1073,7 +1103,7 @@ where
         Head: Clone + Display + IsFunc,
         Leaf: Clone + PartialEq + Eq + Display + Hash + Debug,
     {
-        let (body, _correspondence) = Facts(self.body.clone()).to_query(typeinfo, fresh_gen);
+        let (body, _correspondence) = Facts::to_query(&self.body, typeinfo, fresh_gen);
         let mut binding = body.get_vars();
         let mut ctx =
             CoreActionContext::new(typeinfo, &mut binding, fresh_gen, union_to_set_optimization);
@@ -1105,7 +1135,7 @@ impl ResolvedRuleExt for ResolvedRule {
         let value_eq = &typeinfo.get_prims("value-eq").unwrap()[0];
         let value_eq = |at1: &ResolvedAtomTerm, at2: &ResolvedAtomTerm| {
             ResolvedCall::Primitive(SpecializedPrimitive {
-                primitive: value_eq.clone(),
+                prim_with_id: value_eq.clone(),
                 input: vec![at1.output(), at2.output()],
                 output: UnitSort.to_arcsort(),
             })
@@ -1131,6 +1161,126 @@ mod tests {
     use super::*;
 
     type TestCoreRule = GenericCoreRule<String, String, String>;
+
+    #[test]
+    fn test_query_lowering_preserves_order_spans_and_mapping() {
+        struct RecordingFresh(Vec<String>);
+
+        impl FreshGen<String, String> for RecordingFresh {
+            fn fresh(&mut self, hint: &String) -> String {
+                let name = format!("@v{}", self.0.len());
+                self.0.push(hint.clone());
+                name
+            }
+        }
+
+        let mut typeinfo = TypeInfo::default();
+        typeinfo
+            .global_sorts
+            .insert("g".to_owned(), I64Sort.to_arcsort());
+        let mut parser = Parser::default();
+        let mut facts: Vec<_> = ["(= (outer (inner x 7)) (right))", "(outer g)", "(= g 7)"]
+            .into_iter()
+            .map(|source| parser.get_fact_from_string(None, source).unwrap())
+            .collect();
+        facts.extend(
+            ["x", "7"]
+                .into_iter()
+                .map(|source| Fact::Fact(parser.get_expr_from_string(None, source).unwrap())),
+        );
+        let mut fresh = RecordingFresh(vec![]);
+        let (query, mapped) = Facts::to_query(&facts, &typeinfo, &mut fresh);
+
+        assert_eq!(fresh.0, vec!["outer", "inner", "right", "outer"]);
+        assert_eq!(
+            query
+                .atoms
+                .iter()
+                .map(|atom| {
+                    let head = match &atom.head {
+                        HeadOrEq::Head(head) => head.as_str(),
+                        HeadOrEq::Eq => "=",
+                    };
+                    format!("{head}: {}", ListDisplay(&atom.args, " "))
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                "inner: x 7 @v1",
+                "outer: @v1 @v0",
+                "right: @v2",
+                "=: @v0 @v2",
+                "outer: g @v3",
+                "=: g 7",
+            ]
+        );
+        assert!(matches!(query.atoms[0].args[0], GenericAtomTerm::Var(..)));
+        assert!(matches!(
+            query.atoms[0].args[1],
+            GenericAtomTerm::Literal(..)
+        ));
+        assert!(matches!(
+            query.atoms[4].args[0],
+            GenericAtomTerm::Global(..)
+        ));
+        assert!(matches!(
+            query.atoms[5].args[0],
+            GenericAtomTerm::Global(..)
+        ));
+        assert_eq!(
+            query
+                .atoms
+                .iter()
+                .map(|atom| atom.span.string())
+                .collect::<Vec<_>>(),
+            vec![
+                "(inner x 7)",
+                "(outer (inner x 7))",
+                "(right)",
+                "(= (outer (inner x 7)) (right))",
+                "(outer g)",
+                "(= g 7)",
+            ]
+        );
+        assert_eq!(
+            query
+                .atoms
+                .iter()
+                .map(|atom| {
+                    atom.args
+                        .iter()
+                        .map(|arg| arg.span().string())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                vec!["x", "7", "(inner x 7)"],
+                vec!["(inner x 7)", "(outer (inner x 7))"],
+                vec!["(right)"],
+                vec!["(outer (inner x 7))", "(right)"],
+                vec!["g", "(outer g)"],
+                vec!["g", "7"],
+            ]
+        );
+
+        let mut correspondence = vec![];
+        let original: Vec<_> = mapped
+            .into_iter()
+            .map(|fact| {
+                fact.map_symbols(
+                    &mut |var| {
+                        correspondence.push(format!("{}: {}", var.head, var.to));
+                        var.head
+                    },
+                    &mut |var| var,
+                )
+            })
+            .collect();
+        assert_eq!(original, facts);
+        assert_eq!(
+            correspondence,
+            vec!["inner: @v1", "outer: @v0", "right: @v2", "outer: @v3"]
+        );
+    }
 
     fn make_var(name: &str) -> GenericAtomTerm<String> {
         GenericAtomTerm::Var(span!(), name.to_string())

@@ -1,29 +1,19 @@
-//! # egglog
-//! egglog is a language specialized for writing equality saturation
-//! applications. It is the successor to the rust library [egg](https://github.com/egraphs-good/egg).
-//! egglog is faster and more general than egg.
-//!
-//! # Documentation
-//! Documentation for the egglog language can be found here: [`Command`].
-//!
-//! # Tutorial
-//! We have a [text tutorial](https://egraphs-good.github.io/egglog-tutorial/01-basics.html) on egglog and how to use it.
-//! We also have a slightly outdated [video tutorial](https://www.youtube.com/watch?v=N2RDQGRBrSY).
-//!
-//!
-//!
+#![doc = include_str!("lib.md")]
+pub mod api;
 pub mod ast;
 #[cfg(feature = "bin")]
 mod cli;
 mod command_macro;
 pub mod constraint;
 mod core;
+mod exec_state;
 pub mod extract;
 pub mod prelude;
+mod proofs;
+
 pub mod scheduler;
 mod serialize;
 pub mod sort;
-mod term_encoding;
 mod termdag;
 mod typechecking;
 pub mod util;
@@ -36,40 +26,53 @@ pub use ast::{ResolvedExpr, ResolvedFact, ResolvedVar};
 #[cfg(feature = "bin")]
 pub use cli::*;
 use constraint::{Constraint, Problem, SimpleTypeConstraint, TypeConstraint};
+use core::CoreActionContext;
+use core::ResolvedAtomTerm;
 pub use core::{Atom, AtomTerm};
-use core::{CoreActionContext, ResolvedAtomTerm};
 pub use core::{ResolvedCall, SpecializedPrimitive};
-pub use core_relations::{BaseValue, ContainerValue, ExecutionState, Value};
-use core_relations::{ExternalFunctionId, make_external_func};
+pub use core_relations::{BaseValue, ContainerValue, Value};
+use core_relations::{ExecutionState, ExternalFunctionId, make_external_func};
 use csv::Writer;
+pub use egglog_add_primitive::add_literal_prim;
 pub use egglog_add_primitive::add_primitive;
+pub use egglog_add_primitive::add_primitive_with_validator;
 use egglog_ast::generic_ast::{Change, GenericExpr, Literal};
 use egglog_ast::span::Span;
 use egglog_ast::util::ListDisplay;
-pub use egglog_bridge::FunctionRow;
 use egglog_bridge::{ColumnTy, QueryEntry};
 use egglog_core_relations as core_relations;
 use egglog_numeric_id as numeric_id;
 use egglog_reports::{ReportLevel, RunReport};
-use extract::{CostModel, DefaultCost, Extractor, TreeAdditiveCostModel};
+pub use exec_state::{
+    Context, Core, Enode, FullState, FunctionEntry, PureState, Read, ReadState, Write, WriteState,
+};
+use extract::DefaultCost;
 use indexmap::map::Entry;
 use log::{Level, log_enabled};
 use numeric_id::DenseIdMap;
 use prelude::*;
+pub use proofs::proof_encoding_helpers::{file_supports_proofs, program_supports_proofs};
+
+/// Read-only proof reconstruction API.
+pub mod proof {
+    pub use crate::proofs::proof_format::{Justification, Proof, ProofId, ProofStore, Proposition};
+}
 use scheduler::{SchedulerId, SchedulerRecord};
 pub use serialize::{SerializeConfig, SerializeOutput, SerializedNode};
 use sort::*;
+use std::any::{Any, TypeId};
 use std::fmt::{Debug, Display, Formatter};
 use std::fs::File;
 use std::hash::Hash;
-use std::io::{Read, Write as _};
+use std::io::{Read as _, Write as _};
 use std::iter::once;
 use std::ops::Deref;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::Arc;
-pub use termdag::{Term, TermDag, TermId};
+pub use termdag::{OrdTerm, Term, TermDag, TermId};
 use thiserror::Error;
+pub use typechecking::FuncType;
+pub use typechecking::PrimitiveValidator;
 pub use typechecking::TypeError;
 pub use typechecking::TypeInfo;
 use util::*;
@@ -77,33 +80,81 @@ use util::*;
 use crate::ast::desugar::desugar_command;
 use crate::ast::*;
 use crate::core::{GenericActionsExt, ResolvedRuleExt};
-pub use crate::term_encoding::file_supports_proofs;
-use crate::term_encoding::{EncodingState, TermState, command_supports_proof_encoding};
+use crate::proofs::proof_encoding::{EncodingState, ProofInstrumentor};
+use crate::proofs::proof_encoding_helpers::{
+    ProofEncodingUnsupportedReason, command_supports_proof_encoding,
+};
+use crate::proofs::proof_extraction::ProveExistsError;
+use crate::proofs::proof_format::{ProofId, ProofStore};
+use crate::proofs::proof_normal_form::proof_form;
 
 pub const GLOBAL_NAME_PREFIX: &str = "$";
 
 pub type ArcSort = Arc<dyn Sort>;
 
-/// A trait for implementing custom primitive operations in egglog.
+/// Methods shared by every kind-specific primitive trait.
 ///
-/// Primitives are built-in functions that can be called in both rule queries and actions.
-pub trait Primitive {
-    /// Returns the name of this primitive operation.
+/// `name` and `get_type_constraints` aren't capability-dependent, so
+/// the four kind-specific traits ([`PurePrim`], [`WritePrim`],
+/// [`ReadPrim`], [`FullPrim`]) share this supertrait.
+pub trait Primitive: Send + Sync + 'static {
+    /// Returns the name of this primitive.
     fn name(&self) -> &str;
 
-    /// Constructs a type constraint for the primitive that uses the span information
-    /// for error localization.
+    /// Constructs a type constraint for this primitive.
     fn get_type_constraints(&self, span: &Span) -> Box<dyn TypeConstraint>;
-
-    /// Applies the primitive operation to the given arguments.
-    ///
-    /// Returns `Some(value)` if the operation succeeds, or `None` if it fails.
-    fn apply(&self, exec_state: &mut ExecutionState, args: &[Value]) -> Option<Value>;
 }
 
-/// A user-defined command output trait.
-pub trait UserDefinedCommandOutput: Debug + std::fmt::Display + Send + Sync {}
-impl<T> UserDefinedCommandOutput for T where T: Debug + std::fmt::Display + Send + Sync {}
+/// A primitive whose body sees a [`PureState`]. Register via
+/// [`EGraph::add_pure_primitive`].
+pub trait PurePrim: Primitive {
+    fn apply<'a, 'db>(&self, state: PureState<'a, 'db>, args: &[Value]) -> Option<Value>;
+}
+
+/// A primitive whose body sees a [`WriteState`]. Register via
+/// [`EGraph::add_write_primitive`].
+pub trait WritePrim: Primitive {
+    fn apply<'a, 'db>(&self, state: WriteState<'a, 'db>, args: &[Value]) -> Option<Value>;
+}
+
+/// A primitive whose body sees a [`ReadState`]. Register via
+/// [`EGraph::add_read_primitive`].
+pub trait ReadPrim: Primitive {
+    fn apply<'a, 'db>(&self, state: ReadState<'a, 'db>, args: &[Value]) -> Option<Value>;
+}
+
+/// A primitive whose body sees a [`FullState`]. Register via
+/// [`EGraph::add_full_primitive`].
+pub trait FullPrim: Primitive {
+    fn apply<'a, 'db>(&self, state: FullState<'a, 'db>, args: &[Value]) -> Option<Value>;
+}
+
+/// A type-erased output from a user-defined command.
+pub trait UserDefinedCommandOutput: Debug + std::fmt::Display + Send + Sync {
+    /// Views a stored output as [`Any`] so consumers can safely downcast it.
+    ///
+    /// Call this on a `&dyn UserDefinedCommandOutput`; smart pointers that
+    /// themselves satisfy this trait should first be dereferenced with
+    /// `as_ref()`.
+    ///
+    /// [`CommandOutput::UserDefined`] owns its output, so values stored there
+    /// satisfy the required `'static` bound. Keeping the bound on this method
+    /// lets borrowed values continue to implement `UserDefinedCommandOutput`.
+    fn as_any(&self) -> &dyn Any
+    where
+        Self: 'static;
+}
+impl<T> UserDefinedCommandOutput for T
+where
+    T: Debug + std::fmt::Display + Send + Sync,
+{
+    fn as_any(&self) -> &dyn Any
+    where
+        Self: 'static,
+    {
+        self
+    }
+}
 
 /// Output from a command.
 #[derive(Clone, Debug)]
@@ -113,58 +164,100 @@ pub enum CommandOutput {
     PrintFunctionSize(usize),
     /// The name of all functions and their sizes
     PrintAllFunctionsSize(Vec<(String, usize)>),
-    /// The best function found after extracting
-    ExtractBest(TermDag, DefaultCost, Term),
-    /// The variants of a function found after extracting
-    ExtractVariants(TermDag, Vec<Term>),
+    /// The best term found after extracting
+    ExtractBest(TermDag, DefaultCost, TermId),
+    /// The variants of a function found after extracting. Like normal extraction, but has to choose one extraction per e-node in the e-class.
+    ExtractVariants(TermDag, Vec<TermId>),
+    /// A high-level proof witnessing constructor existence
+    ProveExists {
+        proof_store: ProofStore,
+        proof_id: ProofId,
+    },
     /// The report from all runs
     OverallStatistics(RunReport),
     /// A printed function and all its values
-    PrintFunction(Function, TermDag, Vec<(Term, Term)>, PrintFunctionMode),
+    PrintFunction(Function, TermDag, Vec<(TermId, TermId)>, PrintFunctionMode),
     /// The report from a single run
     RunSchedule(RunReport),
     /// A user defined output
     UserDefined(Arc<dyn UserDefinedCommandOutput>),
 }
 
+impl CommandOutput {
+    /// Render command outputs to a string that is identical whether the program
+    /// ran normally or under proof encoding (`--proofs`). Drops outputs that
+    /// legitimately differ or are non-deterministic (timing, `PrintFunction`
+    /// per #793, extraction variants) and reduces `ExtractBest` to its cost.
+    pub fn snapshot_stable_under_proof_encoding(outputs: &[CommandOutput]) -> String {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                CommandOutput::OverallStatistics(_) => None,
+                CommandOutput::PrintFunction(..) => None,
+                CommandOutput::ExtractBest(_, cost, _) => {
+                    Some(format!("(extraction-costs {cost})\n"))
+                }
+                CommandOutput::ExtractVariants(..) => None,
+                other => Some(other.to_string()),
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+}
+
 impl std::fmt::Display for CommandOutput {
     /// Format the command output for display, ending with a newline.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CommandOutput::PrintFunctionSize(size) => writeln!(f, "{}", size),
+            CommandOutput::PrintFunctionSize(size) => writeln!(f, "{size}"),
             CommandOutput::PrintAllFunctionsSize(names_and_sizes) => {
-                for name in names_and_sizes {
-                    writeln!(f, "{}: {}", name.0, name.1)?;
+                write!(f, "(")?;
+                for (i, (name, size)) in names_and_sizes.iter().enumerate() {
+                    // indent except for the first line
+                    if i > 0 {
+                        write!(f, " ")?;
+                    }
+                    // write the pair of funciton symbol and size
+                    write!(f, "({name} {size})")?;
+                    // add a newline except at the end
+                    if i < names_and_sizes.len() - 1 {
+                        writeln!(f)?;
+                    }
                 }
-                Ok(())
+                writeln!(f, ")")
             }
             CommandOutput::ExtractBest(termdag, _cost, term) => {
-                writeln!(f, "{}", termdag.to_string(term))
+                writeln!(f, "{}", termdag.to_string(*term))
             }
             CommandOutput::ExtractVariants(termdag, terms) => {
                 writeln!(f, "(")?;
                 for expr in terms {
-                    writeln!(f, "   {}", termdag.to_string(expr))?;
+                    writeln!(f, "   {}", termdag.to_string(*expr))?;
                 }
                 writeln!(f, ")")
             }
+            CommandOutput::ProveExists {
+                proof_store,
+                proof_id,
+            } => writeln!(f, "{}", proof_store.proof_to_string(*proof_id)),
             CommandOutput::OverallStatistics(run_report) => {
-                write!(f, "Overall statistics:\n{}", run_report)
+                write!(f, "Overall statistics:\n{run_report}")
             }
             CommandOutput::PrintFunction(function, termdag, terms_and_outputs, mode) => {
-                let out_is_unit = function.schema.output.name() == UnitSort.name();
+                let out_is_unit = function.func_type.output.name() == UnitSort.name();
                 if *mode == PrintFunctionMode::CSV {
                     let mut wtr = Writer::from_writer(vec![]);
-                    for (term, output) in terms_and_outputs {
+                    for (term_id, output) in terms_and_outputs {
+                        let term = termdag.get(*term_id);
                         match term {
                             Term::App(name, children) => {
                                 let mut values = vec![name.clone()];
                                 for child_id in children {
-                                    values.push(termdag.to_string(termdag.get(*child_id)));
+                                    values.push(termdag.to_string(*child_id));
                                 }
 
                                 if !out_is_unit {
-                                    values.push(termdag.to_string(output));
+                                    values.push(termdag.to_string(*output));
                                 }
                                 wtr.write_record(&values).map_err(|_| std::fmt::Error)?;
                             }
@@ -176,9 +269,9 @@ impl std::fmt::Display for CommandOutput {
                 } else {
                     writeln!(f, "(")?;
                     for (term, output) in terms_and_outputs.iter() {
-                        write!(f, "   {}", termdag.to_string(term))?;
+                        write!(f, "   {}", termdag.to_string(*term))?;
                         if !out_is_unit {
-                            write!(f, " -> {}", termdag.to_string(output))?;
+                            write!(f, " -> {}", termdag.to_string(*output))?;
                         }
                         writeln!(f)?;
                     }
@@ -206,6 +299,12 @@ impl std::fmt::Display for CommandOutput {
 /// let mut egraph = EGraph::default();
 /// egraph.parse_and_run_program(None, "(datatype Math (Num i64) (Add Math Math))").unwrap();
 /// ```
+trait ExtensionStateValue: Any + dyn_clone::DynClone + Send + Sync {}
+
+impl<T> ExtensionStateValue for T where T: Any + Clone + Send + Sync {}
+
+dyn_clone::clone_trait_object!(ExtensionStateValue);
+
 #[derive(Clone)]
 pub struct EGraph {
     backend: egglog_bridge::EGraph,
@@ -218,16 +317,20 @@ pub struct EGraph {
     rulesets: IndexMap<String, Ruleset>,
     pub fact_directory: Option<PathBuf>,
     pub seminaive: bool,
+    pub no_decomp: bool,
     type_info: TypeInfo,
     /// The run report unioned over all runs so far.
     overall_run_report: RunReport,
     schedulers: DenseIdMap<SchedulerId, SchedulerRecord>,
     commands: IndexMap<String, Arc<dyn UserDefinedCommand>>,
+    extension_state: HashMap<TypeId, Box<dyn ExtensionStateValue>>,
     strict_mode: bool,
-    warned_about_missing_global_prefix: bool,
+    warned_about_global_prefix: bool,
     /// Registry for command-level macros
     command_macros: CommandMacroRegistry,
     proof_state: EncodingState,
+    /// In proof mode, this is the program before proof instrumentation and the version we use for proof checking.
+    proof_check_program: Vec<ResolvedNCommand>,
 }
 
 /// A user-defined command allows users to inject custom command that can be called
@@ -237,7 +340,7 @@ pub struct EGraph {
 /// it has an exclusive access to the e-graph.
 pub trait UserDefinedCommand: Send + Sync {
     /// Run the command with the given arguments.
-    fn update(&self, egraph: &mut EGraph, args: &[Expr]) -> Result<Option<CommandOutput>, Error>;
+    fn update(&self, egraph: &mut EGraph, args: &[Expr]) -> Result<Vec<CommandOutput>, Error>;
 }
 
 /// A function in the e-graph.
@@ -247,7 +350,7 @@ pub trait UserDefinedCommand: Send + Sync {
 #[derive(Clone)]
 pub struct Function {
     decl: ResolvedFunctionDecl,
-    schema: ResolvedSchema,
+    func_type: Arc<FuncType>,
     can_subsume: bool,
     backend_id: egglog_bridge::FunctionId,
 }
@@ -258,31 +361,37 @@ impl Function {
         &self.decl.name
     }
 
-    /// Get the schema of the function.
-    pub fn schema(&self) -> &ResolvedSchema {
-        &self.schema
+    /// The function's resolved signature.
+    pub fn func_type(&self) -> &FuncType {
+        &self.func_type
     }
 
     /// Whether this function supports subsumption.
     pub fn can_subsume(&self) -> bool {
         self.can_subsume
     }
-}
 
-#[derive(Clone, Debug)]
-pub struct ResolvedSchema {
-    pub input: Vec<ArcSort>,
-    pub output: ArcSort,
-}
+    /// Whether this is a let binding
+    pub fn is_let_binding(&self) -> bool {
+        self.decl.internal_let
+    }
 
-impl ResolvedSchema {
-    /// Get the type at position `index`, counting the `output` sort as at position `input.len()`.
-    pub fn get_by_pos(&self, index: usize) -> Option<&ArcSort> {
-        if self.input.len() == index {
-            Some(&self.output)
-        } else {
-            self.input.get(index)
-        }
+    /// Whether this function is internally hidden (e.g., compiler-generated
+    /// helper tables that should not appear in user-facing listings).
+    pub fn is_hidden(&self) -> bool {
+        self.decl.internal_hidden
+    }
+
+    /// The term-constructor name associated with this function table, if
+    /// any. Set on view tables created by the term/proof encoding to refer
+    /// back to the user-visible constructor name.
+    pub fn term_constructor(&self) -> Option<&str> {
+        self.decl.term_constructor.as_deref()
+    }
+
+    /// Whether this constructor is excluded from ordinary extraction.
+    pub fn is_unextractable(&self) -> bool {
+        self.decl.unextractable
     }
 }
 
@@ -290,32 +399,36 @@ impl Debug for Function {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Function")
             .field("decl", &self.decl)
-            .field("schema", &self.schema)
+            .field("func_type", &self.func_type)
             .finish()
     }
 }
 
 impl Default for EGraph {
     fn default() -> Self {
+        let mut parser = Parser::default();
+        let proof_state = EncodingState::new(&mut parser.symbol_gen);
         let mut eg = Self {
             backend: Default::default(),
-            parser: Default::default(),
+            parser,
             names: Default::default(),
             pushed_egraph: Default::default(),
             functions: Default::default(),
             rulesets: Default::default(),
             fact_directory: None,
             seminaive: true,
+            no_decomp: false,
             overall_run_report: Default::default(),
             type_info: Default::default(),
             schedulers: Default::default(),
             commands: Default::default(),
+            extension_state: Default::default(),
             strict_mode: false,
-            warned_about_missing_global_prefix: false,
+            warned_about_global_prefix: false,
             command_macros: Default::default(),
-            proof_state: Default::default(),
+            proof_state,
+            proof_check_program: vec![],
         };
-
         add_base_sort(&mut eg, UnitSort, span!()).unwrap();
         add_base_sort(&mut eg, StringSort, span!()).unwrap();
         add_base_sort(&mut eg, BoolSort, span!()).unwrap();
@@ -328,10 +441,39 @@ impl Default for EGraph {
         eg.type_info.add_presort::<VecSort>(span!()).unwrap();
         eg.type_info.add_presort::<FunctionSort>(span!()).unwrap();
         eg.type_info.add_presort::<MultiSetSort>(span!()).unwrap();
+        eg.type_info.add_presort::<PairSort>(span!()).unwrap();
 
-        add_primitive!(&mut eg, "!=" = |a: #, b: #| -?> () {
-            (a != b).then_some(())
-        });
+        // Add != with a validator that computes inequality result
+        let neq_validator = |termdag: &mut TermDag, args: &[TermId]| -> Option<TermId> {
+            if args.len() == 2 && args[0] != args[1] {
+                // Return unit literal for successful inequality
+                Some(termdag.lit(Literal::Unit))
+            } else {
+                None
+            }
+        };
+        add_primitive_with_validator!(
+            &mut eg,
+            "!=" = |a: #, b: #| -?> () {
+                (a != b).then_some(())
+            },
+            neq_validator
+        );
+
+        add_primitive_with_validator!(
+            &mut eg,
+            "bool-!=" = |a: #, b: #| -> bool {
+                (a != b)
+            },
+            |termdag: &mut TermDag, args: &[TermId]| -> Option<TermId> {
+                if args.len() == 2 {
+                    Some(termdag.lit(Literal::Bool(args[0] != args[1])))
+                } else {
+                    None
+                }
+            }
+        );
+
         add_primitive!(&mut eg, "value-eq" = |a: #, b: #| -?> () {
             (a == b).then_some(())
         });
@@ -349,11 +491,32 @@ impl Default for EGraph {
     }
 }
 
+struct ResolvedNCommands {
+    desugared: Vec<ResolvedNCommand>,
+    /// In proof mode, populated with the desugared program before instrumented with proofs
+    desugared_before_proofs: Vec<ResolvedNCommand>,
+}
+
+struct ResolvedNCommandsWithOutput {
+    outputs: Vec<CommandOutput>,
+    resolved: Vec<ResolvedNCommand>,
+    /// In proof mode, populated with the desugared program before instrumented with proofs
+    resolved_before_proofs: Vec<ResolvedNCommand>,
+}
+
 #[derive(Debug, Error)]
 #[error("Not found: {0}")]
 pub struct NotFoundError(String);
 
 impl EGraph {
+    /// Create a new e-graph configured with `num_threads`.
+    ///
+    /// Passing `1` keeps execution serial. Passing `0` uses available
+    /// parallelism.
+    pub fn new(num_threads: usize) -> Self {
+        EGraph::default().with_num_threads(num_threads)
+    }
+
     /// Create a new e-graph with the term-encoding pipeline enabled.
     ///
     /// In term-encoding mode the e-graph eagerly instruments every constructor
@@ -368,16 +531,85 @@ impl EGraph {
         egraph
     }
 
+    /// Create a new e-graph with proof generation enabled.
+    pub fn new_with_proofs() -> Self {
+        let mut egraph = EGraph::new_with_term_encoding();
+        egraph.proof_state.proofs_enabled = true;
+        egraph
+    }
+
     /// Enable the term-encoding pipeline on an existing `EGraph`.
     ///
-    /// This is primarily a convenience for builder-style APIs that start with
-    /// `EGraph::default()` before deciding whether term encoding is required.  The
-    /// e-graph must still be empty when this is invoked; enabling term encoding
-    /// after commands have been added is unsupported and will lead to panics when
-    /// encoding is attempted.
-    pub fn with_term_encoding_enabled(mut self) -> Self {
+    /// This method is to support the current CLI implementation with egglog-experimental (https://github.com/egraphs-good/egglog/issues/768)
+    #[cfg(feature = "bin")]
+    pub(crate) fn with_term_encoding_enabled(mut self) -> Self {
         self.proof_state.original_typechecking = Some(Box::new(self.clone()));
         self
+    }
+
+    /// Enable proof generation on this e-graph.
+    /// TODO proofs should be turned on during creation of the e-graph, not afterwards.
+    /// This method is to support the current CLI implementation with egglog-experimental (https://github.com/egraphs-good/egglog/issues/768)
+    #[cfg(feature = "bin")]
+    pub(crate) fn with_proofs_enabled(mut self) -> Self {
+        self = self.with_term_encoding_enabled();
+        self.proof_state.proofs_enabled = true;
+        self
+    }
+
+    /// Enable testing of getting proofs for all `check` commands.
+    pub fn with_proof_testing(mut self) -> Self {
+        self.proof_state.proof_testing = true;
+        self
+    }
+
+    /// Return a copy of this e-graph configured with `num_threads`.
+    pub fn with_num_threads(mut self, num_threads: usize) -> Self {
+        self.set_num_threads(num_threads);
+        self
+    }
+
+    /// Set the number of threads used by this e-graph.
+    ///
+    /// Passing `1` keeps execution serial. Passing `0` uses available
+    /// parallelism.
+    pub fn set_num_threads(&mut self, num_threads: usize) {
+        self.backend.set_num_threads(num_threads);
+        if let Some(original) = &mut self.proof_state.original_typechecking {
+            original.set_num_threads(num_threads);
+        }
+    }
+
+    /// Return the number of threads configured for this e-graph.
+    pub fn num_threads(&self) -> usize {
+        self.backend.num_threads()
+    }
+
+    /// Return extension-owned state stored on this e-graph.
+    ///
+    /// Extension state is keyed by Rust type and follows the same lifecycle as
+    /// the rest of the e-graph: cloning an [`EGraph`] clones the state, and
+    /// `push`/`pop` snapshots and restores it.
+    pub fn extension_state<T>(&self) -> Option<&T>
+    where
+        T: Send + Sync + 'static,
+    {
+        let value = self.extension_state.get(&TypeId::of::<T>())?;
+        (value.as_ref() as &dyn Any).downcast_ref()
+    }
+
+    /// Return mutable extension-owned state, inserting `T::default()` when absent.
+    pub fn extension_state_or_default<T>(&mut self) -> &mut T
+    where
+        T: Default + Clone + Send + Sync + 'static,
+    {
+        let value = self
+            .extension_state
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Box::new(T::default()));
+        (value.as_mut() as &mut dyn Any)
+            .downcast_mut()
+            .expect("extension state entry must have the requested type")
     }
 
     /// Add a user-defined command to the e-graph
@@ -422,6 +654,14 @@ impl EGraph {
         self.strict_mode
     }
 
+    /// Configure whether the internal reserved symbol (@) is allowed in user-defined names.
+    /// WARNING: do not use, this is for testing running egglog after desugaring.
+    /// Public so files.rs can use it, hidden from documentation because it is not intended for general use.
+    #[doc(hidden)]
+    pub fn ensure_no_reserved_symbols(&mut self, should_ensure: bool) {
+        self.parser.ensure_no_reserved_symbols = should_ensure;
+    }
+
     fn ensure_global_name_prefix(&mut self, span: &Span, name: &str) -> Result<(), TypeError> {
         if name.starts_with(GLOBAL_NAME_PREFIX) {
             return Ok(());
@@ -443,20 +683,38 @@ impl EGraph {
         canonical_name: &str,
     ) -> Result<(), TypeError> {
         if self.strict_mode {
-            return Err(TypeError::NonGlobalPrefixed {
-                name: format!("{}{}", GLOBAL_NAME_PREFIX, canonical_name),
+            return Err(TypeError::GlobalMissingPrefix {
+                name: format!("{GLOBAL_NAME_PREFIX}{canonical_name}"),
                 span: span.clone(),
             });
         }
-        if self.warned_about_missing_global_prefix {
+        if self.warned_about_global_prefix {
             return Ok(());
         }
-        self.warned_about_missing_global_prefix = true;
+        self.warned_about_global_prefix = true;
         log::warn!(
-            "{}\nGlobal `{}` should start with `{}`. Enable `--strict-mode` to turn this warning into an error. Suppressing additional warnings of this type.",
-            span,
-            canonical_name,
-            GLOBAL_NAME_PREFIX
+            "{span}\nGlobal `{canonical_name}` should start with `{GLOBAL_NAME_PREFIX}`. Enable `--strict-mode` to turn this warning into an error. Suppressing additional warnings of this type."
+        );
+        Ok(())
+    }
+
+    fn warn_prefixed_non_globals(
+        &mut self,
+        span: &Span,
+        canonical_name: &str,
+    ) -> Result<(), TypeError> {
+        if self.strict_mode {
+            return Err(TypeError::NonGlobalPrefixed {
+                name: canonical_name.to_string(),
+                span: span.clone(),
+            });
+        }
+        if self.warned_about_global_prefix {
+            return Ok(());
+        }
+        self.warned_about_global_prefix = true;
+        log::warn!(
+            "{span}\nNon-global `{canonical_name}` should not start with `{GLOBAL_NAME_PREFIX}`. Enable `--strict-mode` to turn this warning into an error. Suppressing additional warnings of this type."
         );
         Ok(())
     }
@@ -477,11 +735,13 @@ impl EGraph {
     /// egraph.
     pub fn pop(&mut self) -> Result<(), Error> {
         match self.pushed_egraph.take() {
-            Some(e) => {
-                // Copy the overall report from the popped egraph
-                let overall_run_report = self.overall_run_report.clone();
+            Some(mut e) => {
+                // Preserve the overall report from the popped egraph
+                std::mem::swap(&mut self.overall_run_report, &mut e.overall_run_report);
+                // Preserve the symbol generator so that fresh symbols
+                // generated after pop don't collide with ones generated before pop.
+                std::mem::swap(&mut self.parser.symbol_gen, &mut e.parser.symbol_gen);
                 *self = *e;
-                self.overall_run_report = overall_run_report;
                 Ok(())
             }
             None => Err(Error::Pop(span!())),
@@ -514,12 +774,36 @@ impl EGraph {
                 ))
             }
             GenericExpr::Call(_, ResolvedCall::Primitive(p), args) => {
-                let translated_args = args
+                let mut translated_args = args
                     .iter()
                     .map(|arg| self.translate_expr_to_mergefn(arg))
                     .collect::<Result<Vec<_>, _>>()?;
+                if p.name() == "unstable-fn" {
+                    let Some(GenericExpr::Lit(span, Literal::String(name))) = args.first() else {
+                        return Err(Error::BackendError(
+                            "expected string literal after `unstable-fn`".into(),
+                        ));
+                    };
+                    let resolved = resolve_function_container_target_with_context(
+                        &self.backend,
+                        &self.functions,
+                        &self.type_info,
+                        name,
+                        p,
+                        self.backend
+                            .action_registry()
+                            .read()
+                            .unwrap()
+                            .default_panic_id(),
+                        // Merge expressions evaluate in the `Write` context.
+                        crate::Context::Write,
+                        span,
+                    )?;
+                    translated_args[0] =
+                        egglog_bridge::MergeFn::Const(self.backend.base_values().get(resolved));
+                }
                 Ok(egglog_bridge::MergeFn::Primitive(
-                    p.external_id(),
+                    p.external_id(crate::Context::Write),
                     translated_args,
                 ))
             }
@@ -527,33 +811,63 @@ impl EGraph {
     }
 
     fn declare_function(&mut self, decl: &ResolvedFunctionDecl) -> Result<(), Error> {
-        let get_sort = |name: &String| match self.type_info.get_sort_by_name(name) {
-            Some(sort) => Ok(sort.clone()),
-            None => Err(Error::TypeError(TypeError::UndefinedSort(
-                name.to_owned(),
-                decl.span.clone(),
-            ))),
+        // Typechecking records the signatures it resolves, so reuse that.
+        // Desugaring also generates declarations (the functions global bindings
+        // lower to, proof tables) without typechecking them; resolving those
+        // here is what keeps every declared function reachable by name.
+        let func_type = match self.type_info.get_func_type(&decl.name) {
+            Some(func_type) => {
+                debug_assert!(
+                    func_type.subtype == decl.subtype
+                        && func_type.input.len() == decl.schema.input.len()
+                        && func_type
+                            .input
+                            .iter()
+                            .zip(&decl.schema.input)
+                            .all(|(sort, name)| sort.name() == name)
+                        && func_type.output.name() == decl.schema.output,
+                    "recorded signature for {} disagrees with its declaration",
+                    decl.name
+                );
+                func_type.clone()
+            }
+            None => {
+                let get_sort = |name: &String| match self.type_info.get_sort_by_name(name) {
+                    Some(sort) => Ok(sort.clone()),
+                    None => Err(Error::TypeError(TypeError::UndefinedSort(
+                        name.to_owned(),
+                        decl.span.clone(),
+                    ))),
+                };
+                let func_type = Arc::new(FuncType {
+                    name: decl.name.clone(),
+                    subtype: decl.subtype,
+                    input: decl
+                        .schema
+                        .input
+                        .iter()
+                        .map(get_sort)
+                        .collect::<Result<Vec<_>, _>>()?,
+                    output: get_sort(&decl.schema.output)?,
+                    has_default: decl.default.is_some(),
+                });
+                self.type_info.declare_func_type(func_type.clone());
+                func_type
+            }
         };
-
-        let input = decl
-            .schema
-            .input
-            .iter()
-            .map(get_sort)
-            .collect::<Result<Vec<_>, _>>()?;
-        let output = get_sort(&decl.schema.output)?;
 
         let can_subsume = match decl.subtype {
             FunctionSubtype::Constructor => true,
-            FunctionSubtype::Relation => true,
-            FunctionSubtype::Custom => false,
+            // View tables (functions with term_constructor) need subsumption support
+            FunctionSubtype::Custom => decl.term_constructor.is_some(),
         };
 
         use egglog_bridge::{DefaultVal, MergeFn};
         let backend_id = self.backend.add_table(egglog_bridge::FunctionConfig {
-            schema: input
+            schema: func_type
+                .input
                 .iter()
-                .chain([&output])
+                .chain([&func_type.output])
                 .map(|sort| sort.column_ty(&self.backend))
                 .collect(),
             default: match decl.subtype {
@@ -576,11 +890,9 @@ impl EGraph {
                         DefaultVal::ConstReadOnly(self.backend.base_values().get::<()>(()))
                     }
                 },
-                FunctionSubtype::Relation => DefaultVal::Const(self.backend.base_values().get(())),
             },
             merge: match decl.subtype {
                 FunctionSubtype::Constructor => MergeFn::UnionId,
-                FunctionSubtype::Relation => MergeFn::AssertEq,
                 FunctionSubtype::Custom => match &decl.merge {
                     None => MergeFn::AssertEq,
                     Some(expr) => self.translate_expr_to_mergefn(expr)?,
@@ -592,10 +904,15 @@ impl EGraph {
 
         let function = Function {
             decl: decl.clone(),
-            schema: ResolvedSchema { input, output },
+            func_type,
             can_subsume,
             backend_id,
         };
+        if function.is_hidden() {
+            self.type_info
+                .hidden_functions
+                .insert(function.name().to_owned());
+        }
 
         let old = self.functions.insert(decl.name.clone(), function);
         if old.is_some() {
@@ -606,68 +923,6 @@ impl EGraph {
         }
 
         Ok(())
-    }
-
-    /// Extract rows of a table using the default cost model with name sym
-    /// The `include_output` parameter controls whether the output column is always extracted
-    /// For functions, the output column is usually useful
-    /// For constructors and relations, the output column can be ignored
-    pub fn function_to_dag(
-        &self,
-        sym: &str,
-        n: usize,
-        include_output: bool,
-    ) -> Result<(Vec<Term>, Option<Vec<Term>>, TermDag), Error> {
-        let func = self
-            .functions
-            .get(sym)
-            .ok_or(TypeError::UnboundFunction(sym.to_owned(), span!()))?;
-        let mut rootsorts = func.schema.input.clone();
-        if include_output {
-            rootsorts.push(func.schema.output.clone());
-        }
-        let extractor = Extractor::compute_costs_from_rootsorts(
-            Some(rootsorts),
-            self,
-            TreeAdditiveCostModel::default(),
-        );
-
-        let mut termdag = TermDag::default();
-        let mut inputs: Vec<Term> = Vec::new();
-        let mut output: Option<Vec<Term>> = if include_output {
-            Some(Vec::new())
-        } else {
-            None
-        };
-
-        let extract_row = |row: egglog_bridge::FunctionRow| {
-            if inputs.len() < n {
-                // include subsumed rows
-                let mut children: Vec<Term> = Vec::new();
-                for (value, sort) in row.vals.iter().zip(&func.schema.input) {
-                    let (_, term) = extractor
-                        .extract_best_with_sort(self, &mut termdag, *value, sort.clone())
-                        .unwrap_or_else(|| (0, termdag.var("Unextractable".into())));
-                    children.push(term);
-                }
-                inputs.push(termdag.app(sym.to_owned(), children));
-                if include_output {
-                    let value = row.vals[func.schema.input.len()];
-                    let sort = &func.schema.output;
-                    let (_, term) = extractor
-                        .extract_best_with_sort(self, &mut termdag, value, sort.clone())
-                        .unwrap_or_else(|| (0, termdag.var("Unextractable".into())));
-                    output.as_mut().unwrap().push(term);
-                }
-                true
-            } else {
-                false
-            }
-        };
-
-        self.backend.for_each_while(func.backend_id, extract_row);
-
-        Ok((inputs, output, termdag))
     }
 
     /// Iterate over each row in a function table.
@@ -694,16 +949,16 @@ impl EGraph {
 
     /// Convert a Value to a String. Panics if the value is not a String.
     pub fn eval_string(&self, value: Value) -> String {
-        self.backend.base_values().unwrap::<String>(value)
+        self.backend.base_values().unwrap::<S>(value).0
     }
-
     /// Print up to `n` the tuples in a given function.
     /// Print all tuples if `n` is not provided.
     pub fn print_function(
         &mut self,
         sym: &str,
         n: Option<usize>,
-        file: Option<File>,
+        file: Option<(File, PathBuf)>,
+        span: Span,
         mode: PrintFunctionMode,
     ) -> Result<Option<CommandOutput>, Error> {
         let n = match n {
@@ -726,40 +981,80 @@ impl EGraph {
         let terms_and_outputs: Vec<_> = terms.into_iter().zip(outputs.unwrap()).collect();
         let output = CommandOutput::PrintFunction(f.clone(), termdag, terms_and_outputs, mode);
         match file {
-            Some(mut file) => {
+            Some((mut file, path)) => {
                 log::info!("Writing output to file");
                 file.write_all(output.to_string().as_bytes())
-                    .expect("Error writing to file");
+                    .map_err(|e| Error::IoError(path, e, span.clone()))?;
                 Ok(None)
             }
             None => Ok(Some(output)),
         }
     }
 
+    /// Provide a program for use in proof checking.
+    /// This enables testing of a desugared egglog proof program outside of proof mode.
+    /// When proof_testing is true, turns all the `check` commands into `prove` commands.
+    /// Not intended for general use but needed in files.rs, so public but hidden.
+    #[doc(hidden)]
+    pub fn set_proof_checking_program(
+        &mut self,
+        prog: Vec<Command>,
+        proof_testing: bool,
+    ) -> Result<(), Error> {
+        // make a new e-graph, desugar the program in proof mode
+        let mut proof_check_eg = EGraph::new_with_proofs();
+        if proof_testing {
+            proof_check_eg = proof_check_eg.with_proof_testing();
+        }
+        let resolved = proof_check_eg.process_program_internal(prog, false)?;
+
+        self.proof_check_program = resolved.resolved_before_proofs;
+        Ok(())
+    }
+
     /// Print the size of a function. If no function name is provided,
-    /// print the size of all functions in "name: len" pairs.
+    /// print the size of all non-hidden functions as an s-expression list of
+    /// `(name size)` pairs, e.g. `((name size) ...)`.
     pub fn print_size(&self, sym: Option<&str>) -> Result<CommandOutput, Error> {
         if let Some(sym) = sym {
+            // In proof mode, we have view tables instead of term tables.
+            // So we do a linear scan to find the view table first, falling back on the normal table otherwise.
+            // (We don't check the proof mode flag so that this still works after desugaring)
             let f = self
                 .functions
-                .get(sym)
+                .values()
+                .find(|f| f.decl.term_constructor.as_deref() == Some(sym))
+                .or_else(|| self.functions.get(sym))
                 .ok_or(TypeError::UnboundFunction(sym.to_owned(), span!()))?;
+            // Skip hidden and let_binding functions
+            if f.decl.internal_hidden || f.decl.internal_let {
+                return Err(TypeError::UnboundFunction(sym.to_owned(), span!()).into());
+            }
             let size = self.backend.table_size(f.backend_id);
-            log::info!("Function {} has size {}", sym, size);
+            log::info!("Function {sym} has size {size}");
             Ok(CommandOutput::PrintFunctionSize(size))
         } else {
-            // Print size of all functions
+            // Print size of all non-hidden, non-let_binding functions
+            // For view tables, use the term_constructor name instead
             let mut lens = self
                 .functions
                 .iter()
-                .map(|(sym, f)| (sym.clone(), self.backend.table_size(f.backend_id)))
+                .filter(|(_, f)| !f.decl.internal_hidden && !f.decl.internal_let)
+                .map(|(sym, f)| {
+                    let name = f
+                        .decl
+                        .term_constructor
+                        .clone()
+                        .unwrap_or_else(|| sym.clone());
+                    (name, self.backend.table_size(f.backend_id))
+                })
                 .collect::<Vec<_>>();
 
             // Function name's alphabetical order
             lens.sort_by_key(|(name, _)| name.clone());
             if log_enabled!(Level::Info) {
                 for (sym, len) in &lens {
-                    log::info!("Function {} has size {}", sym, len);
+                    log::info!("Function {sym} has size {len}");
                 }
             }
             Ok(CommandOutput::PrintAllFunctionsSize(lens))
@@ -771,33 +1066,12 @@ impl EGraph {
         match sched {
             ResolvedSchedule::Run(span, config) => self.run_rules(span, config),
             ResolvedSchedule::Repeat(_span, limit, sched) => {
-                // Fast zero-report serial loop when running a single ruleset without `:until`
-                if matches!(self.backend.report_level(), ReportLevel::TimeOnly) {
-                    let single_ruleset = match sched.as_ref() {
-                        ResolvedSchedule::Run(_, cfg) if cfg.until.is_none() => {
-                            Some(cfg.ruleset.as_str())
-                        }
-                        ResolvedSchedule::Sequence(_, seq) if seq.len() == 1 => match &seq[0] {
-                            ResolvedSchedule::Run(_, cfg) if cfg.until.is_none() => {
-                                Some(cfg.ruleset.as_str())
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(ruleset) = single_ruleset {
-                        let steps = self.run_ruleset_fast(ruleset, *limit, false)?;
-                        let mut report = RunReport::default();
-                        report.updated = steps > 0;
-                        return Ok(report);
-                    }
-                }
                 let mut report = RunReport::default();
                 for _i in 0..*limit {
                     let rec = self.run_schedule(sched)?;
-                    let updated = rec.updated;
+                    let can_stop = rec.can_stop;
                     report.union(rec);
-                    if !updated {
+                    if can_stop {
                         break;
                     }
                 }
@@ -805,11 +1079,22 @@ impl EGraph {
             }
             ResolvedSchedule::Saturate(_span, sched) => {
                 let mut report = RunReport::default();
+                let mut i = 0usize;
                 loop {
+                    i += 1;
+                    log::debug!(
+                        "Saturate iteration {i} start: {}",
+                        Self::schedule_for_log(sched)
+                    );
                     let rec = self.run_schedule(sched)?;
                     let updated = rec.updated;
+                    log::debug!(
+                        "Saturate iteration {i} end: {}",
+                        Self::run_report_debug_summary(&rec)
+                    );
                     report.union(rec);
                     if !updated {
+                        log::debug!("Saturate reached fixpoint after {i} iteration(s)");
                         break;
                     }
                 }
@@ -825,67 +1110,77 @@ impl EGraph {
         }
     }
 
-    /// Extract a value to a [`TermDag`] and [`Term`] in the [`TermDag`] using the default cost model.
-    /// See also [`EGraph::extract_value_with_cost_model`] for more control.
-    pub fn extract_value(
-        &self,
-        sort: &ArcSort,
-        value: Value,
-    ) -> Result<(TermDag, Term, DefaultCost), Error> {
-        self.extract_value_with_cost_model(sort, value, TreeAdditiveCostModel::default())
-    }
-
-    /// Extract a value to a [`TermDag`] and [`Term`] in the [`TermDag`].
-    /// Note that the `TermDag` may contain a superset of the nodes in the `Term`.
-    /// See also [`EGraph::extract_value_to_string`] for convenience.
-    pub fn extract_value_with_cost_model<CM: CostModel<DefaultCost> + 'static>(
-        &self,
-        sort: &ArcSort,
-        value: Value,
-        cost_model: CM,
-    ) -> Result<(TermDag, Term, DefaultCost), Error> {
-        let extractor =
-            Extractor::compute_costs_from_rootsorts(Some(vec![sort.clone()]), self, cost_model);
-        let mut termdag = TermDag::default();
-        let (cost, term) = extractor.extract_best(self, &mut termdag, value).unwrap();
-        Ok((termdag, term, cost))
-    }
-
-    /// Extract a value to a string for printing.
-    /// See also [`EGraph::extract_value`] for more control.
-    pub fn extract_value_to_string(
-        &self,
-        sort: &ArcSort,
-        value: Value,
-    ) -> Result<(String, DefaultCost), Error> {
-        let (termdag, term, cost) = self.extract_value(sort, value)?;
-        Ok((termdag.to_string(&term), cost))
-    }
-
     fn run_rules(&mut self, span: &Span, config: &ResolvedRunConfig) -> Result<RunReport, Error> {
         log::debug!("Running ruleset: {}", config.ruleset);
         let mut report: RunReport = Default::default();
 
         let GenericRunConfig { ruleset, until } = config;
 
-        if let Some(facts) = until {
-            if self.check_facts(span, facts).is_ok() {
-                log::info!(
-                    "Breaking early because of facts:\n {}!",
-                    ListDisplay(facts, "\n")
-                );
-                return Ok(report);
-            }
+        if !self.rulesets.contains_key(ruleset) {
+            return Err(Error::NoSuchRuleset(ruleset.clone(), span.clone()));
+        }
+
+        if let Some(facts) = until
+            && self.check_facts(span, facts).is_ok()
+        {
+            log::info!(
+                "Breaking early because of facts:\n {}!",
+                ListDisplay(facts, "\n")
+            );
+            return Ok(report);
         }
 
         let subreport = self.step_rules(ruleset)?;
         report.union(subreport);
 
         if log_enabled!(Level::Debug) {
-            log::debug!("database size: {}", self.num_tuples());
+            log::debug!(
+                "Finished ruleset {ruleset}: database size {}, {}",
+                self.num_tuples(),
+                Self::run_report_debug_summary(&report)
+            );
         }
 
         Ok(report)
+    }
+
+    fn run_report_debug_summary(report: &RunReport) -> String {
+        let mut rules = report
+            .num_matches_per_rule
+            .iter()
+            .filter(|(_, matches)| **matches > 0)
+            .collect::<Vec<_>>();
+        rules.sort_by(|(_, left), (_, right)| right.cmp(left));
+
+        let top_rules = rules
+            .into_iter()
+            .take(5)
+            .map(|(rule, matches)| {
+                format!("{}={matches}", Self::truncate_for_log(rule.as_ref(), 80))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        format!(
+            "updated={}, can_stop={}, iterations={}, top_matches=[{}]",
+            report.updated,
+            report.can_stop,
+            report.iterations.len(),
+            top_rules
+        )
+    }
+
+    fn schedule_for_log(sched: &ResolvedSchedule) -> String {
+        Self::truncate_for_log(&sched.to_string(), 160)
+    }
+
+    fn truncate_for_log(s: &str, limit: usize) -> String {
+        let mut s = s.replace('\n', " ");
+        if s.len() > limit {
+            s.truncate(limit);
+            s.push_str("...");
+        }
+        s
     }
 
     /// Runs a ruleset for an iteration.
@@ -902,8 +1197,8 @@ impl EGraph {
         ) {
             match &rulesets[ruleset] {
                 Ruleset::Rules(rules) => {
-                    for (_, id) in rules.values() {
-                        ids.push(*id);
+                    for rule in rules.values() {
+                        ids.push(rule.backend_id);
                     }
                 }
                 Ruleset::Combined(sub_rulesets) => {
@@ -919,7 +1214,7 @@ impl EGraph {
 
         let iteration_report = self
             .backend
-            .run_rules(&rule_ids)
+            .run_rules(&rule_ids, Some(&self.type_info))
             .map_err(|e| Error::BackendError(e.to_string()))?;
 
         Ok(RunReport::singleton(ruleset, iteration_report))
@@ -939,26 +1234,30 @@ impl EGraph {
             ruleset: &str,
             rulesets: &IndexMap<String, Ruleset>,
             ids: &mut Vec<egglog_bridge::RuleId>,
-        ) {
-            match &rulesets[ruleset] {
+        ) -> Result<(), Error> {
+            match rulesets
+                .get(ruleset)
+                .ok_or_else(|| Error::NoSuchRuleset(ruleset.to_owned(), span!()))?
+            {
                 Ruleset::Rules(rules) => {
-                    for (_, id) in rules.values() {
-                        ids.push(*id);
+                    for compiled in rules.values() {
+                        ids.push(compiled.backend_id);
                     }
                 }
                 Ruleset::Combined(sub_rulesets) => {
                     for sub_ruleset in sub_rulesets {
-                        collect_rule_ids(sub_ruleset, rulesets, ids);
+                        collect_rule_ids(sub_ruleset, rulesets, ids)?;
                     }
                 }
             }
+            Ok(())
         }
 
         let mut rule_ids = Vec::new();
-        collect_rule_ids(ruleset, &self.rulesets, &mut rule_ids);
+        collect_rule_ids(ruleset, &self.rulesets, &mut rule_ids)?;
 
         self.backend
-            .run_rules_fast(&rule_ids, limit, depth_first)
+            .run_rules_fast(&rule_ids, limit, depth_first, Some(&self.type_info))
             .map_err(|e| Error::BackendError(e.to_string()))
     }
 
@@ -977,13 +1276,27 @@ impl EGraph {
         )?;
         let (query, actions) = (&core_rule.body, &core_rule.head);
 
-        let rule_id = {
-            let mut translator = BackendRule::new(
-                self.backend.new_rule(&rule.name, self.seminaive),
-                &self.functions,
-                &self.type_info,
+        // The `:naive` rule option opts a single rule out of seminaive
+        // evaluation. This widens primitive-context selection from
+        // Pure/Write to Read/Full, so primitives that read or write the
+        // database can run inside this rule.
+        let seminaive = self.seminaive && !rule.eval_mode.is_naive();
+        // The `:no-decomp` rule option (and the global `--no-decomp`
+        // flag) skips tree-decomposition in query planning, forcing
+        // the single-bag fast path.
+        let no_decomp = self.no_decomp || rule.no_decomp;
+        let requires_read_context = !seminaive
+            || matches!(
+                rule.eval_mode,
+                RuleEvalMode::Naive | RuleEvalMode::UnsafeSeminaive
             );
-            translator.query(query, false);
+
+        let rule_id = {
+            let mut rb = self.backend.new_rule(&rule.name, seminaive);
+            rb.set_no_decomp(no_decomp);
+            let mut translator =
+                BackendRule::new(rb, &self.functions, &self.type_info, requires_read_context);
+            translator.query(query, rule.include_subsumed)?;
             translator.actions(actions)?;
             translator.build()
         };
@@ -993,10 +1306,16 @@ impl EGraph {
                 Ruleset::Rules(rules) => {
                     match rules.entry(rule.name.clone()) {
                         indexmap::map::Entry::Occupied(_) => {
-                            let name = rule.name;
-                            panic!("Rule '{name}' was already present")
+                            return Err(Error::RuleAlreadyExists(rule.name, rule.span));
                         }
-                        indexmap::map::Entry::Vacant(e) => e.insert((core_rule, rule_id)),
+                        indexmap::map::Entry::Vacant(e) => e.insert(CompiledRule {
+                            core: Arc::new(core_rule),
+                            backend_id: rule_id,
+                            seminaive,
+                            requires_read_context,
+                            no_decomp,
+                            include_subsumed: rule.include_subsumed,
+                        }),
                     };
                     Ok(rule.name)
                 }
@@ -1021,10 +1340,11 @@ impl EGraph {
             self.backend.new_rule("eval_actions", false),
             &self.functions,
             &self.type_info,
+            true, // global action: Read/Full contexts (may read the DB)
         );
         translator.actions(&actions)?;
         let id = translator.build();
-        let result = self.backend.run_rules(&[id]);
+        let result = self.backend.run_rules(&[id], Some(&self.type_info));
         self.backend.free_rule(id);
 
         match result {
@@ -1033,20 +1353,271 @@ impl EGraph {
         }
     }
 
+    /// Get the list of all functions in the e-graph.
+    pub fn get_function_names(&self) -> Vec<String> {
+        self.functions.keys().cloned().collect()
+    }
+
+    /// Iterate over every `(name, function)` pair registered in the
+    /// e-graph, in registration order.
+    pub fn functions_iter(&self) -> impl Iterator<Item = (&String, &Function)> {
+        self.functions.iter()
+    }
+
+    /// Run `f` against a raw execution state, with this e-graph's declarations
+    /// visible to any primitive it reaches.
+    ///
+    /// Every execution egglog starts goes through here or its `_tracked` twin,
+    /// so no call site has to decide whether a primitive it cannot see might
+    /// want to resolve a signature.
+    fn with_execution_state<R>(&self, f: impl FnOnce(&mut ExecutionState<'_>) -> R) -> R {
+        self.backend.with_execution_state(Some(&self.type_info), f)
+    }
+
+    /// [`EGraph::with_execution_state`], also reporting whether `f` staged a
+    /// mutation.
+    fn with_execution_state_tracked<R>(
+        &self,
+        f: impl FnOnce(&mut ExecutionState<'_>) -> R,
+    ) -> (R, bool) {
+        self.backend
+            .with_execution_state_tracked(Some(&self.type_info), f)
+    }
+
+    /// Run a read-only closure against the e-graph. The closure receives
+    /// a [`ReadState`], so it can read but not write. Because this
+    /// borrows `&self`, the closure and its callbacks may also call other
+    /// `&self` methods such as [`EGraph::value_to_base`].
+    pub fn read<R>(&self, f: impl FnOnce(ReadState<'_, '_>) -> R) -> R {
+        let registry = self.backend.action_registry().clone();
+        let guard = registry.read().unwrap();
+        self.with_execution_state_tracked(|es| f(ReadState::wrap(es, &guard, Context::Read)))
+            .0
+    }
+
+    /// Call `f` on each [`FunctionEntry`] of a function table. Top-level
+    /// form of [`Read::function_entries`]; errors if `name` is a
+    /// constructor or unregistered.
+    pub fn function_entries(
+        &self,
+        name: &str,
+        f: impl FnMut(FunctionEntry<'_>),
+    ) -> Result<(), Error> {
+        self.read(|rs| rs.function_entries(name, f))
+    }
+
+    /// Like [`EGraph::function_entries`], but stops when `f` returns `false`.
+    pub fn function_entries_while(
+        &self,
+        name: &str,
+        f: impl FnMut(FunctionEntry<'_>) -> bool,
+    ) -> Result<(), Error> {
+        self.read(|rs| rs.function_entries_while(name, f))
+    }
+
+    /// Call `f` on each [`Enode`] of a constructor / relation table.
+    /// Top-level form of [`Read::constructor_enodes`]; errors if `name`
+    /// is a function or unregistered.
+    pub fn constructor_enodes(&self, name: &str, f: impl FnMut(Enode<'_>)) -> Result<(), Error> {
+        self.read(|rs| rs.constructor_enodes(name, f))
+    }
+
+    /// Like [`EGraph::constructor_enodes`], but stops when `f` returns `false`.
+    pub fn constructor_enodes_while(
+        &self,
+        name: &str,
+        f: impl FnMut(Enode<'_>) -> bool,
+    ) -> Result<(), Error> {
+        self.read(|rs| rs.constructor_enodes_while(name, f))
+    }
+
+    /// Remove every row from the named function in bulk.
+    ///
+    /// This is intended as a faster alternative to issuing a `(delete …)` for
+    /// every row of the function: it drops the backing row storage in
+    /// O(1)-in-row-count time, rather than O(n) per-row teardown. Any pending
+    /// staged inserts/removes for this function are dropped as part of the
+    /// clear, so callers that have staged updates they want to land first
+    /// should arrange for those to be flushed beforehand.
+    ///
+    /// Cached indexes and subsets that reference this table are invalidated by
+    /// a generation bump and are lazily rebuilt against the now-empty table on
+    /// next access.
+    ///
+    /// Raises an error if the function does not exist.
+    pub fn clear_function(&mut self, func_name: &str) -> Result<(), Error> {
+        let backend_id = self
+            .functions
+            .get(func_name)
+            .ok_or_else(|| TypeError::UnboundFunction(func_name.to_string(), span!()))?
+            .backend_id;
+        self.backend.clear_table(backend_id);
+        Ok(())
+    }
+
     /// Evaluates an expression, returns the sort of the expression and the evaluation result.
     pub fn eval_expr(&mut self, expr: &Expr) -> Result<(ArcSort, Value), Error> {
         let span = expr.span();
         let command = Command::Action(Action::Expr(span.clone(), expr.clone()));
-        let resolved_commands = self.resolve_command(command)?;
-        assert_eq!(resolved_commands.len(), 1);
-        let resolved_command = resolved_commands.into_iter().next().unwrap();
+        let resolved = self.resolve_command(command)?;
+        if self.are_proofs_enabled() {
+            self.proof_check_program
+                .extend(resolved.desugared_before_proofs);
+        }
+        let resolved_commands = resolved.desugared;
+
+        if resolved_commands.len() != 1 {
+            return Err(Error::BackendError(
+                "eval_expr expects a single resolved command".to_string(),
+            ));
+        }
+        let Some(resolved_command) = resolved_commands.into_iter().next() else {
+            return Err(Error::BackendError(
+                "eval_expr expects a single resolved command".to_string(),
+            ));
+        };
         let resolved_expr = match resolved_command {
             ResolvedNCommand::CoreAction(ResolvedAction::Expr(_, resolved_expr)) => resolved_expr,
-            _ => unreachable!(),
+            cmd => {
+                return Err(Error::BackendError(format!(
+                    "eval_expr: unexpected resolved command: {cmd:?}"
+                )));
+            }
         };
         let sort = resolved_expr.output_type();
         let value = self.eval_resolved_expr(span, &resolved_expr)?;
         Ok((sort, value))
+    }
+
+    /// Typecheck an expression under explicit local bindings, an expected
+    /// output sort, and a primitive call context.
+    ///
+    /// `bindings` contains the local variables in scope while resolving `expr`.
+    /// Each tuple is `(name, span, sort)`, where `span` is used for diagnostics
+    /// tied to that binding. `output_sort` constrains overload resolution and
+    /// output-type inference for the expression. Global references are rewritten
+    /// into the same zero-argument function calls used during command execution.
+    /// `context` should match the runtime context where the resolved expression
+    /// will be evaluated.
+    pub fn typecheck_expr_with_bindings_and_output(
+        &mut self,
+        expr: &Expr,
+        bindings: &[(String, Span, ArcSort)],
+        output_sort: ArcSort,
+        context: Context,
+    ) -> Result<ResolvedExpr, TypeError> {
+        let mut binding_map = IndexMap::default();
+        binding_map.reserve(bindings.len());
+        for (name, span, sort) in bindings {
+            if binding_map
+                .insert(name.as_str(), (span.clone(), sort.clone()))
+                .is_some()
+            {
+                return Err(TypeError::AlreadyDefined(name.clone(), span.clone()));
+            }
+        }
+        let resolved = self.type_info.typecheck_expr_with_output(
+            &mut self.parser.symbol_gen,
+            expr,
+            &binding_map,
+            output_sort,
+            context,
+        )?;
+        Ok(remove_globals::remove_globals_expr(resolved))
+    }
+
+    /// Replace literal `(unstable-fn "...")` targets with hidden evaluator bindings.
+    ///
+    /// The returned expression must be evaluated with the returned bindings in
+    /// scope before any caller-supplied local bindings. This lets direct
+    /// execution-state evaluation use the same hidden `ResolvedFunction` value
+    /// that backend rule lowering injects for `unstable-fn`.
+    ///
+    /// For example, a resolved body like `(unstable-app (unstable-fn "f") _0)`
+    /// cannot evaluate the string literal `"f"` directly. This helper replaces
+    /// the `(unstable-fn "f")` sub-expression with a fresh hidden variable and
+    /// returns a binding from that variable to the prepared function value.
+    pub fn prepare_unstable_fn_targets_for_eval(
+        &mut self,
+        expr: &ResolvedExpr,
+    ) -> Result<(ResolvedExpr, Vec<(String, Value)>), Error> {
+        let mut bindings = Vec::new();
+        let expr = self.prepare_unstable_fn_targets_for_eval_inner(expr, &mut bindings)?;
+        Ok((expr, bindings))
+    }
+
+    fn prepare_unstable_fn_targets_for_eval_inner(
+        &mut self,
+        expr: &ResolvedExpr,
+        bindings: &mut Vec<(String, Value)>,
+    ) -> Result<ResolvedExpr, Error> {
+        match expr {
+            ResolvedExpr::Lit(..) | ResolvedExpr::Var(..) => Ok(expr.clone()),
+            ResolvedExpr::Call(span, resolved_call, children) => {
+                if let ResolvedCall::Primitive(prim) = resolved_call
+                    && prim.name() == "unstable-fn"
+                {
+                    let Some(ResolvedExpr::Lit(target_span, Literal::String(name))) =
+                        children.first()
+                    else {
+                        return Err(Error::BackendError(format!(
+                            "{}\nunstable-fn requires a literal string function name",
+                            children
+                                .first()
+                                .map(ResolvedExpr::span)
+                                .unwrap_or_else(|| Span::Panic)
+                        )));
+                    };
+                    let panic_id = self.backend.new_panic(format!(
+                        "unstable-fn over `{name}` was applied in a context where its wrapped \
+                         function is not valid for this call site, if in a rule, add :naive."
+                    ));
+                    let resolved_function = resolve_function_container_target_with_context(
+                        &self.backend,
+                        &self.functions,
+                        &self.type_info,
+                        name,
+                        prim,
+                        panic_id,
+                        // Top-level action evaluation runs in the `Full` context.
+                        crate::Context::Full,
+                        target_span,
+                    )?;
+                    let fn_value = self.backend.base_values().get(resolved_function);
+                    let binding_name = self.parser.symbol_gen.fresh("unstable_fn_target");
+                    bindings.push((binding_name.clone(), fn_value));
+                    let mut prepared_children = Vec::with_capacity(children.len());
+                    prepared_children.push(ResolvedExpr::Var(
+                        target_span.clone(),
+                        ResolvedVar {
+                            name: binding_name,
+                            sort: children[0].output_type(),
+                            is_global_ref: false,
+                        },
+                    ));
+                    for child in &children[1..] {
+                        prepared_children.push(
+                            self.prepare_unstable_fn_targets_for_eval_inner(child, bindings)?,
+                        );
+                    }
+                    return Ok(ResolvedExpr::Call(
+                        span.clone(),
+                        resolved_call.clone(),
+                        prepared_children,
+                    ));
+                }
+
+                let prepared_children = children
+                    .iter()
+                    .map(|child| self.prepare_unstable_fn_targets_for_eval_inner(child, bindings))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ResolvedExpr::Call(
+                    span.clone(),
+                    resolved_call.clone(),
+                    prepared_children,
+                ))
+            }
+        }
     }
 
     fn eval_resolved_expr(&mut self, span: Span, expr: &ResolvedExpr) -> Result<Value, Error> {
@@ -1067,6 +1638,7 @@ impl EGraph {
             self.backend.new_rule("eval_resolved_expr", false),
             &self.functions,
             &self.type_info,
+            true, // global action: Read/Full contexts (may read the DB)
         );
 
         let result_var = ResolvedVar {
@@ -1098,11 +1670,11 @@ impl EGraph {
         );
 
         let id = translator.build();
-        let rule_result = self.backend.run_rules(&[id]);
+        let rule_result = self.backend.run_rules(&[id], Some(&self.type_info));
         self.backend.free_rule(id);
         self.backend.free_external_func(ext_id);
         let _ = rule_result.map_err(|e| {
-            Error::BackendError(format!("Failed to evaluate expression '{}': {}", expr, e))
+            Error::BackendError(format!("Failed to evaluate expression '{expr}': {e}"))
         })?;
 
         let result = result.lock().unwrap().unwrap();
@@ -1132,6 +1704,9 @@ impl EGraph {
             body: facts.to_vec(),
             name: fresh_name.clone(),
             ruleset: fresh_ruleset.clone(),
+            eval_mode: RuleEvalMode::default(),
+            no_decomp: false,
+            include_subsumed: false,
         };
         let core_rule = rule.to_canonicalized_core_rule(
             &self.type_info,
@@ -1144,27 +1719,31 @@ impl EGraph {
         let ext_sc_ref = ext_sc.clone();
         let ext_id = self
             .backend
-            .register_external_func(Box::new(make_external_func(move |_, _| {
+            .register_external_func(Box::new(make_external_func(move |exec_state, _| {
                 *ext_sc_ref.lock().unwrap() = Some(());
+                exec_state.trigger_early_stop();
                 Some(Value::new_const(0))
             })));
 
+        let mut rb = self.backend.new_rule("check_facts", false);
+        rb.set_no_decomp(self.no_decomp);
         let mut translator = BackendRule::new(
-            self.backend.new_rule("check_facts", false),
+            rb,
             &self.functions,
             &self.type_info,
+            true, // global query: Read context (may read the DB)
         );
-        translator.query(&query, true);
+        translator.query(&query, true)?;
         translator
             .rb
             .call_external_func(ext_id, &[], egglog_bridge::ColumnTy::Id, || {
                 "this function will never panic".to_string()
             });
         let id = translator.build();
-        let _ = self.backend.run_rules(&[id]).unwrap();
+        let run_result = self.backend.run_rules(&[id], Some(&self.type_info));
         self.backend.free_rule(id);
-
         self.backend.free_external_func(ext_id);
+        run_result.map_err(|e| Error::BackendError(e.to_string()))?;
 
         let ext_sc_val = ext_sc.lock().unwrap().take();
         let matched = matches!(ext_sc_val, Some(()));
@@ -1179,11 +1758,43 @@ impl EGraph {
         }
     }
 
-    fn run_command(&mut self, command: ResolvedNCommand) -> Result<Option<CommandOutput>, Error> {
+    fn run_command(&mut self, command: ResolvedNCommand) -> Result<Vec<CommandOutput>, Error> {
         match command {
             // Sorts are already declared during typechecking
-            ResolvedNCommand::Sort(_span, name, _presort_and_args) => {
-                log::info!("Declared sort {}.", name)
+            ResolvedNCommand::Sort {
+                name,
+                uf,
+                proof_func,
+                proof_constructors,
+                ..
+            } => {
+                // Restore the sort's UF tables into proof_state: the constructor
+                // for extraction's `find_canonical`, the index for container
+                // rebuild's leader lookups.
+                if let Some((uf_ctor, uf_index)) = uf {
+                    self.proof_state.uf_parent.insert(name.clone(), uf_ctor);
+                    if let Some(uf_index) = uf_index {
+                        self.proof_state.uf_function.insert(name.clone(), uf_index);
+                    }
+                }
+                // If the sort has a :internal-proof-func field, store the mapping for proof lookup.
+                // This annotation is set by proof instrumentation and consumed here.
+                if let Some(proof_func_name) = proof_func {
+                    self.proof_state
+                        .proof_func_parent
+                        .insert(name.clone(), proof_func_name);
+                }
+                // The Proof sort's :internal-proof-names records the global proof
+                // constructors; restore them so container rebuild can recover them.
+                if let Some(pc) = proof_constructors {
+                    let names = &mut self.proof_state.proof_names;
+                    names.proof_datatype = name.clone();
+                    names.congr_constructor = pc.congr;
+                    names.eq_trans_constructor = pc.trans;
+                    names.eq_sym_constructor = pc.sym;
+                    names.container_normalize_constructor = pc.normalize;
+                }
+                log::info!("Declared sort {name}.")
             }
             ResolvedNCommand::Function(fdecl) => {
                 self.declare_function(&fdecl)?;
@@ -1204,30 +1815,31 @@ impl EGraph {
             }
             ResolvedNCommand::RunSchedule(sched) => {
                 let report = self.run_schedule(&sched)?;
-                log::info!("Ran schedule {}.", sched);
-                log::info!("Report: {}", report);
+                log::info!("Ran schedule {sched}.");
+                log::info!("Report: {report}");
                 self.overall_run_report.union(report.clone());
-                return Ok(Some(CommandOutput::RunSchedule(report)));
+                return Ok(vec![CommandOutput::RunSchedule(report)]);
             }
             ResolvedNCommand::PrintOverallStatistics(span, file) => match file {
                 None => {
                     log::info!("Printed overall statistics");
-                    return Ok(Some(CommandOutput::OverallStatistics(
+                    return Ok(vec![CommandOutput::OverallStatistics(
                         self.overall_run_report.clone(),
-                    )));
+                    )]);
                 }
                 Some(path) => {
                     let mut file = std::fs::File::create(&path)
                         .map_err(|e| Error::IoError(path.clone().into(), e, span.clone()))?;
-                    log::info!("Printed overall statistics to json file {}", path);
+                    log::info!("Printed overall statistics to json file {path}");
 
-                    serde_json::to_writer(&mut file, &self.overall_run_report)
-                        .expect("error serializing to json");
+                    serde_json::to_writer(&mut file, &self.overall_run_report).map_err(|e| {
+                        Error::BackendError(format!("failed writing statistics: {e}"))
+                    })?;
                 }
             },
             ResolvedNCommand::Check(span, facts) => {
                 self.check_facts(&span, &facts)?;
-                log::info!("Checked fact {:?}.", facts);
+                log::info!("Checked fact {facts:?}.");
             }
             ResolvedNCommand::CoreAction(action) => match &action {
                 ResolvedAction::Let(_, name, contents) => {
@@ -1244,40 +1856,36 @@ impl EGraph {
                 let n = self.eval_resolved_expr(span, &variants)?;
                 let n: i64 = self.backend.base_values().unwrap(n);
 
-                let mut termdag = TermDag::default();
-
-                let extractor = Extractor::compute_costs_from_rootsorts(
-                    Some(vec![sort]),
-                    self,
-                    TreeAdditiveCostModel::default(),
-                );
                 return if n == 0 {
-                    if let Some((cost, term)) = extractor.extract_best(self, &mut termdag, x) {
-                        // dont turn termdag into a string if we have messages disabled for performance reasons
-                        if log_enabled!(Level::Info) {
-                            log::info!("extracted with cost {cost}: {}", termdag.to_string(&term));
-                        }
-                        Ok(Some(CommandOutput::ExtractBest(termdag, cost, term)))
-                    } else {
-                        Err(Error::ExtractError(
-                            "Unable to find any valid extraction (likely due to subsume or delete)"
-                                .to_string(),
-                        ))
+                    let (termdag, term, cost) = self.extract_value(&sort, x)?;
+                    // dont turn termdag into a string if we have messages disabled for performance reasons
+                    if log_enabled!(Level::Info) {
+                        log::info!("extracted with cost {cost}: {}", termdag.to_string(term));
                     }
+                    Ok(vec![CommandOutput::ExtractBest(termdag, cost, term)])
                 } else {
                     if n < 0 {
-                        panic!("Cannot extract negative number of variants");
+                        return Err(Error::ExtractError(
+                            "cannot extract a negative number of variants".to_string(),
+                        ));
                     }
-                    let terms: Vec<Term> = extractor
-                        .extract_variants(self, &mut termdag, x, n as usize)
-                        .iter()
-                        .map(|e| e.1.clone())
+                    let extracted = self.extract_variants(vec![(sort, x)], n as usize)?;
+                    let terms: Vec<TermId> = extracted
+                        .variants
+                        .into_iter()
+                        .next()
+                        .expect("extract_variants returns one result for one root")
+                        .into_iter()
+                        .map(|extracted| extracted.term)
                         .collect();
                     if log_enabled!(Level::Info) {
                         let expr_str = expr.to_string();
                         log::info!("extracted {} variants for {expr_str}", terms.len());
                     }
-                    Ok(Some(CommandOutput::ExtractVariants(termdag, terms)))
+                    Ok(vec![CommandOutput::ExtractVariants(
+                        extracted.termdag,
+                        terms,
+                    )])
                 };
             }
             ResolvedNCommand::Push(n) => {
@@ -1299,17 +1907,23 @@ impl EGraph {
             ResolvedNCommand::PrintFunction(span, f, n, file, mode) => {
                 let file = file
                     .map(|file| {
-                        std::fs::File::create(&file)
-                            .map_err(|e| Error::IoError(file.into(), e, span.clone()))
+                        let path: PathBuf = file.into();
+                        match std::fs::File::create(&path) {
+                            Ok(f) => Ok((f, path)),
+                            Err(e) => Err(Error::IoError(path, e, span.clone())),
+                        }
                     })
                     .transpose()?;
-                return self.print_function(&f, n, file, mode).map_err(|e| match e {
-                    Error::TypeError(TypeError::UnboundFunction(f, _)) => {
-                        Error::TypeError(TypeError::UnboundFunction(f, span.clone()))
-                    }
-                    // This case is currently impossible
-                    _ => e,
-                });
+                return self
+                    .print_function(&f, n, file, span.clone(), mode)
+                    .map_err(|e| match e {
+                        Error::TypeError(TypeError::UnboundFunction(f, _)) => {
+                            Error::TypeError(TypeError::UnboundFunction(f, span.clone()))
+                        }
+                        // This case is currently impossible
+                        _ => e,
+                    })
+                    .map(|opt| opt.into_iter().collect());
             }
             ResolvedNCommand::PrintSize(span, f) => {
                 let res = self.print_size(f.as_deref()).map_err(|e| match e {
@@ -1319,7 +1933,7 @@ impl EGraph {
                     // This case is currently impossible
                     _ => e,
                 })?;
-                return Ok(Some(res));
+                return Ok(vec![res]);
             }
             ResolvedNCommand::Fail(span, c) => {
                 let result = self.run_command(*c);
@@ -1329,63 +1943,82 @@ impl EGraph {
                     return Err(Error::ExpectFail(span));
                 }
             }
-            ResolvedNCommand::Input {
-                span: _,
-                name,
-                file,
-            } => {
-                self.input_file(&name, file)?;
+            ResolvedNCommand::Input { span, name, file } => {
+                self.input_file(&name, file, span)?;
             }
             ResolvedNCommand::Output { span, file, exprs } => {
                 let mut filename = self.fact_directory.clone().unwrap_or_default();
                 filename.push(file.as_str());
-                // append to file
+
+                // Preserve the command's file-error ordering: reject an invalid
+                // output path before evaluating expressions.
+                use std::io::Write;
                 let mut f = File::options()
                     .append(true)
                     .create(true)
                     .open(&filename)
                     .map_err(|e| Error::IoError(filename.clone(), e, span.clone()))?;
 
-                let extractor = Extractor::compute_costs_from_rootsorts(
-                    None,
-                    self,
-                    TreeAdditiveCostModel::default(),
-                );
-                let mut termdag: TermDag = Default::default();
-
-                use std::io::Write;
-                for expr in exprs {
-                    let value = self.eval_resolved_expr(span.clone(), &expr)?;
-                    let expr_type = expr.output_type();
-
-                    let term = extractor
-                        .extract_best_with_sort(self, &mut termdag, value, expr_type)
-                        .unwrap()
-                        .1;
-                    writeln!(f, "{}", termdag.to_string(&term))
+                // Evaluation may mutate the e-graph, so finish it before
+                // extraction takes a shared borrow for its prepared costs.
+                let roots = exprs
+                    .iter()
+                    .map(|expr| {
+                        let value = self.eval_resolved_expr(span.clone(), expr)?;
+                        Ok((expr.output_type(), value))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                let extracted = self.extract_best(roots)?;
+                for root in extracted.terms {
+                    let root = root.ok_or_else(|| {
+                        Error::ExtractError(
+                            "Unable to find any valid extraction (likely due to subsume or delete)"
+                                .to_string(),
+                        )
+                    })?;
+                    writeln!(f, "{}", extracted.termdag.to_string(root.term))
                         .map_err(|e| Error::IoError(filename.clone(), e, span.clone()))?;
                 }
 
                 log::info!("Output to '{filename:?}'.")
             }
             ResolvedNCommand::UserDefined(_span, name, exprs) => {
-                let command = self.commands.swap_remove(&name).unwrap_or_else(|| {
-                    panic!("Unrecognized user-defined command: {}", name);
-                });
-                let res = command.update(self, &exprs);
-                self.commands.insert(name, command);
-                return res;
+                let command = self
+                    .commands
+                    .get(&name)
+                    .ok_or_else(|| {
+                        NotFoundError(format!("Unrecognized user-defined command: {name}"))
+                    })?
+                    .clone();
+                return command.update(self, &exprs);
+            }
+
+            ResolvedNCommand::ProveExists(span, resolved_call) => {
+                let mut instrument = ProofInstrumentor { egraph: self };
+                let (proof_store, proof_id) =
+                    instrument
+                        .prove_exists(&resolved_call)
+                        .map_err(|error| Error::ProofError {
+                            span: span.clone(),
+                            error,
+                        })?;
+                return Ok(vec![CommandOutput::ProveExists {
+                    proof_store,
+                    proof_id,
+                }]);
             }
         };
 
-        Ok(None)
+        Ok(vec![])
     }
 
-    fn input_file(&mut self, func_name: &str, file: String) -> Result<(), Error> {
-        let function_type = self
-            .type_info
-            .get_func_type(func_name)
-            .unwrap_or_else(|| panic!("Unrecognized function name {}", func_name));
+    fn input_file(&mut self, func_name: &str, file: String, span: Span) -> Result<(), Error> {
+        let function_type = self.type_info.get_func_type(func_name).ok_or_else(|| {
+            Error::TypeError(TypeError::UnboundFunction(
+                func_name.to_string(),
+                span.clone(),
+            ))
+        })?;
         let func = self.functions.get_mut(func_name).unwrap();
 
         let mut filename = self.fact_directory.clone().unwrap_or_default();
@@ -1393,34 +2026,36 @@ impl EGraph {
 
         // check that the function uses supported types
 
-        for t in &func.schema.input {
+        for t in &func.func_type.input {
             match t.name() {
                 "i64" | "f64" | "String" => {}
-                s => panic!("Unsupported type {} for input", s),
+                s => return Err(Error::UnsupportedInputType(s.to_string(), span.clone())),
             }
         }
 
         if function_type.subtype != FunctionSubtype::Constructor {
-            match func.schema.output.name() {
+            match func.func_type.output.name() {
                 "i64" | "String" | "Unit" => {}
-                s => panic!("Unsupported type {} for input", s),
+                s => return Err(Error::UnsupportedInputType(s.to_string(), span.clone())),
             }
         }
 
-        log::info!("Opening file '{:?}'...", filename);
-        let mut f = File::open(filename).unwrap();
+        log::info!("Opening file '{filename:?}'...");
+        let mut f =
+            File::open(&filename).map_err(|e| Error::IoError(filename.clone(), e, span.clone()))?;
         let mut contents = String::new();
-        f.read_to_string(&mut contents).unwrap();
+        f.read_to_string(&mut contents)
+            .map_err(|e| Error::IoError(filename.clone(), e, span.clone()))?;
 
         // Can also do a row-major Vec<Value>
         let mut parsed_contents: Vec<Vec<Value>> = Vec::with_capacity(contents.lines().count());
 
-        let mut row_schema = func.schema.input.clone();
+        let mut row_schema = func.func_type.input.clone();
         if function_type.subtype == FunctionSubtype::Custom {
-            row_schema.push(func.schema.output.clone());
+            row_schema.push(func.func_type.output.clone());
         }
 
-        log::debug!("{:?}", row_schema);
+        log::debug!("{row_schema:?}");
 
         let unit_val = self.backend.base_values().get(());
 
@@ -1473,19 +2108,21 @@ impl EGraph {
 
         let num_facts = parsed_contents.len();
 
-        let mut table_action = egglog_bridge::TableAction::new(&self.backend, func.backend_id);
+        let table_action = egglog_bridge::TableAction::new(&self.backend, func.backend_id);
 
         if function_type.subtype != FunctionSubtype::Constructor {
-            self.backend.with_execution_state(|es| {
+            self.with_execution_state(|es| {
                 for row in parsed_contents.iter() {
                     table_action.insert(es, row.iter().copied());
                 }
                 Some(unit_val)
             });
         } else {
-            self.backend.with_execution_state(|es| {
+            self.with_execution_state(|es| {
                 for row in parsed_contents.iter() {
-                    table_action.lookup(es, row);
+                    // Constructor semantics: mint a fresh eclass id for
+                    // each missing key.
+                    table_action.lookup_or_insert(es, row);
                 }
                 Some(unit_val)
             });
@@ -1497,46 +2134,35 @@ impl EGraph {
         Ok(())
     }
 
-    /// Desugars, typechecks, and removes globals from a single [`Command`].
-    /// Leverages previous type information in the [`EGraph`] to do so, adding new type information.
-    fn resolve_command(&mut self, command: Command) -> Result<Vec<ResolvedNCommand>, Error> {
-        let desugared = desugar_command(command, &mut self.parser)?;
+    /// Returns true if proofs are enabled.
+    pub fn are_proofs_enabled(&self) -> bool {
+        self.proof_state.proofs_enabled
+    }
 
-        // Add term encoding when it is enabled
+    fn resolve_command_before_proofs(
+        &mut self,
+        command: Command,
+    ) -> Result<Vec<ResolvedNCommand>, Error> {
+        let desugared = desugar_command(command, &mut self.parser, self.proof_state.proof_testing)?;
         if let Some(original_typechecking) = self.proof_state.original_typechecking.as_mut() {
             // Typecheck using the original egraph
             // TODO this is ugly- we don't need an entire e-graph just for type information.
-            let mut typechecked = original_typechecking.typecheck_program(&desugared)?;
+            let typechecked = original_typechecking.typecheck_program(&desugared)?;
 
-            typechecked =
-                proof_global_remover::remove_globals(typechecked, &mut self.parser.symbol_gen);
             for command in &typechecked {
-                self.names.check_shadowing(command)?;
-
-                if !command_supports_proof_encoding(&command.to_command()) {
+                if let Err(reason) = command_supports_proof_encoding(
+                    &command.to_command(),
+                    &original_typechecking.type_info,
+                ) {
                     let command_text = format!("{}", command.to_command());
                     return Err(Error::UnsupportedProofCommand {
                         command: command_text,
+                        reason,
                     });
                 }
             }
 
-            let term_encoding_added = TermState::add_term_encoding(self, typechecked);
-            let mut new_typechecked = vec![];
-            for new_cmd in term_encoding_added {
-                let desugared = desugar_command(new_cmd, &mut self.parser)?;
-
-                // Now typecheck using self, adding term type information.
-                let desugared_typechecked = self.typecheck_program(&desugared)?;
-                // remove globals again, but this time allow primitive globals
-                let desugared_typechecked = remove_globals::remove_globals(
-                    desugared_typechecked,
-                    &mut self.parser.symbol_gen,
-                );
-
-                new_typechecked.extend(desugared_typechecked);
-            }
-            Ok(new_typechecked)
+            Ok(proof_form(typechecked, &mut self.parser.symbol_gen))
         } else {
             let mut typechecked = self.typecheck_program(&desugared)?;
 
@@ -1548,42 +2174,107 @@ impl EGraph {
         }
     }
 
-    /// Run a program, returning the desugared outputs as well as the CommandOutputs.
-    /// Can optionally not run the commands, just adding type information.
+    /// Desugars, typechecks, and removes globals from a single [`Command`].
+    /// Leverages previous type information in the [`EGraph`] to do so, adding new type information.
+    /// When will_run is true, adds to `desugared_commands_run_so_far`, which is used for proof checking.
+    fn resolve_command(&mut self, command: Command) -> Result<ResolvedNCommands, Error> {
+        let resolved_before_proofs = self.resolve_command_before_proofs(command)?;
+
+        // Add term encoding when it is enabled
+        if self.proof_state.original_typechecking.is_none() {
+            Ok(ResolvedNCommands {
+                desugared: resolved_before_proofs,
+                desugared_before_proofs: vec![],
+            })
+        } else {
+            // Now remove globals for actual execution (but NOT from desugared_commands)
+            let typechecked_no_globals = proof_global_remover::remove_globals(
+                resolved_before_proofs.clone(),
+                &mut self.parser.symbol_gen,
+            );
+            for command in &typechecked_no_globals {
+                self.names.check_shadowing(command)?;
+            }
+
+            let term_encoding_added =
+                ProofInstrumentor::add_term_encoding(self, typechecked_no_globals);
+            let mut new_typechecked = vec![];
+            for new_cmd in term_encoding_added {
+                let desugared =
+                    desugar_command(new_cmd, &mut self.parser, self.proof_state.proof_testing)?;
+                for cmd in &desugared {
+                    log::trace!("Desugared term encoding: {}", cmd.to_command());
+                }
+
+                // Now typecheck using self, adding term type information.
+                let desugared_typechecked = self.typecheck_program(&desugared)?;
+                // remove globals again, but this time allow primitive globals
+                let desugared_typechecked = remove_globals::remove_globals(
+                    desugared_typechecked,
+                    &mut self.parser.symbol_gen,
+                );
+
+                new_typechecked.extend(desugared_typechecked);
+            }
+            Ok(ResolvedNCommands {
+                desugared: new_typechecked,
+                desugared_before_proofs: resolved_before_proofs,
+            })
+        }
+    }
+
+    /// Run a program, returning its CommandOutputs, or collect its desugared
+    /// commands without running them, just adding type information.
     fn process_program_internal(
         &mut self,
         program: Vec<Command>,
         run_commands: bool,
-    ) -> Result<(Vec<CommandOutput>, Vec<ResolvedCommand>), Error> {
+    ) -> Result<ResolvedNCommandsWithOutput, Error> {
         let mut outputs = Vec::new();
-        let mut desugared_commands = Vec::new();
+        let mut desugared_before_proofs = Vec::new();
+        let mut desugared = Vec::new();
 
         for before_expanded_command in program {
             // First do user-provided macro expansion for this command,
             // which may rely on type information from previous commands.
+            let macro_type_info = self
+                .proof_state
+                .original_typechecking
+                .as_ref()
+                .map(|egraph| &egraph.type_info)
+                .unwrap_or(&self.type_info);
             let macro_expanded = self.command_macros.apply(
                 before_expanded_command,
                 &mut self.parser.symbol_gen,
-                &self.type_info,
+                macro_type_info,
             )?;
 
             for command in macro_expanded {
                 // handle include specially- we keep them as-is for desugaring
                 if let Command::Include(span, file) = &command {
                     let s = std::fs::read_to_string(file)
-                        .unwrap_or_else(|_| panic!("{span} Failed to read file {file}"));
+                        .map_err(|e| Error::IoError(file.clone().into(), e, span.clone()))?;
                     let included_program = self
                         .parser
                         .get_program_from_string(Some(file.clone()), &s)?;
                     // run program internal on these include commands
-                    let (included_outputs, included_desugared) =
-                        self.process_program_internal(included_program, run_commands)?;
-                    outputs.extend(included_outputs);
-                    desugared_commands.extend(included_desugared);
+                    let resolved = self.process_program_internal(included_program, run_commands)?;
+                    outputs.extend(resolved.outputs);
+                    desugared.extend(resolved.resolved);
+                    desugared_before_proofs.extend(resolved.resolved_before_proofs);
                 } else {
-                    for processed in self.resolve_command(command)? {
-                        desugared_commands.push(processed.to_command());
+                    let resolved = self.resolve_command(command)?;
+                    if run_commands && self.are_proofs_enabled() {
+                        self.proof_check_program
+                            .extend(resolved.desugared_before_proofs.clone());
+                    }
 
+                    if !run_commands {
+                        desugared_before_proofs.extend(resolved.desugared_before_proofs);
+                        desugared.extend(resolved.desugared.clone());
+                    }
+
+                    for processed in resolved.desugared {
                         // even in desugar mode we still run push and pop
                         if run_commands
                             || matches!(
@@ -1592,35 +2283,53 @@ impl EGraph {
                             )
                         {
                             let result = self.run_command(processed)?;
-                            if let Some(output) = result {
-                                outputs.push(output);
-                            }
+                            outputs.extend(result);
                         }
                     }
                 }
             }
         }
 
-        Ok((outputs, desugared_commands))
+        Ok(ResolvedNCommandsWithOutput {
+            outputs,
+            resolved_before_proofs: desugared_before_proofs,
+            resolved: desugared,
+        })
     }
 
     /// Run a program, represented as an AST.
     /// Return a list of messages.
+    ///
+    /// Egglog errors, including `(panic ...)`, are not transactional: effects
+    /// completed before an error remain. After a rule-action error, a successful
+    /// recovery rebuild leaves the database canonical and reusable. Rust panics
+    /// in extension code unwind normally instead of becoming [`enum@Error`] values.
     pub fn run_program(&mut self, program: Vec<Command>) -> Result<Vec<CommandOutput>, Error> {
-        let (outputs, _desugared_commands) = self.process_program_internal(program, true)?;
-        Ok(outputs)
+        let res = self.process_program_internal(program, true)?;
+        Ok(res.outputs)
     }
 
-    /// Desugars an egglog program by parsing and desugaring each command.
+    /// Resolves an egglog program by parsing, typechecking, and desugaring each command.
     /// Outputs a new egglog program without any syntactic sugar, either user provided ([`CommandMacro`]) or built-in (e.g., `rewrite` commands).
-    pub fn desugar_program(
+    /// Also removes globals from the program by replacing with new constructors.
+    pub fn resolve_program(
         &mut self,
         filename: Option<String>,
         input: &str,
     ) -> Result<Vec<ResolvedCommand>, Error> {
         let parsed = self.parser.get_program_from_string(filename, input)?;
-        let (_outputs, desugared_commands) = self.process_program_internal(parsed, false)?;
-        Ok(desugared_commands)
+        let res = self.process_program_internal(parsed, false)?;
+        Ok(res.resolved.into_iter().map(|c| c.to_command()).collect())
+    }
+
+    /// Takes a source program `input` and parses it into a list of [`Command`]s.
+    pub fn parse_program(
+        &mut self,
+        filename: Option<String>,
+        input: &str,
+    ) -> Result<Vec<Command>, Error> {
+        let parsed = self.parser.get_program_from_string(filename, input)?;
+        Ok(parsed)
     }
 
     /// Takes a source program `input`, parses it, runs it, and returns a list of messages.
@@ -1671,6 +2380,11 @@ impl EGraph {
         self.type_info.get_arcsort_by(f)
     }
 
+    /// Returns the unique sort whose runtime values have Rust type `T`.
+    pub fn get_arcsort_for_value_type<T: 'static>(&self) -> ArcSort {
+        self.type_info.get_arcsort_for_value_type::<T>()
+    }
+
     /// Returns all sorts that satisfy the predicate.
     pub fn get_arcsorts_by(&self, f: impl Fn(&ArcSort) -> bool) -> Vec<ArcSort> {
         self.type_info.get_arcsorts_by(f)
@@ -1687,6 +2401,7 @@ impl EGraph {
     }
 
     /// Convert from an egglog value to a Rust type.
+    /// This method assumes `x` belongs to sort `T`.
     pub fn value_to_base<T: BaseValue>(&self, x: Value) -> T {
         self.backend.base_values().unwrap::<T>(x)
     }
@@ -1711,7 +2426,7 @@ impl EGraph {
 
     /// Convert from a Rust container type to an egglog value.
     pub fn container_to_value<T: ContainerValue>(&mut self, x: T) -> Value {
-        self.backend.with_execution_state(|state| {
+        self.with_execution_state(|state| {
             self.backend.container_values().register_val::<T>(x, state)
         })
     }
@@ -1724,12 +2439,46 @@ impl EGraph {
         self.backend.table_size(function_id)
     }
 
-    /// Lookup a tuple in afunction in the e-graph.
-    ///
-    /// Returns `None` if the tuple does not exist.
-    /// `panics` if the function does not exist.
+    /// The total number of rows across all non-hidden functions, including
+    /// global `let` bindings.
+    pub fn total_size(&self) -> usize {
+        self.functions
+            .values()
+            .filter(|f| !f.is_hidden())
+            .map(|f| self.backend.table_size(f.backend_id))
+            .sum()
+    }
+
+    /// The number of e-nodes in the e-graph: the total number of rows across
+    /// visible constructor tables for unionable eq-sorts, including their
+    /// term/proof-encoding views. Analysis functions, global lets, hidden
+    /// helpers, and `relation`s are excluded.
+    pub fn num_nodes(&self) -> usize {
+        self.functions
+            .values()
+            .filter(|f| {
+                // Encoded views all carry `term_constructor`. A constructor's
+                // hidden term table has only its original inputs, while an
+                // analysis function's also stores its output, so only a
+                // constructor view is one column wider than its term table.
+                let is_constructor_view = f.term_constructor().is_some_and(|name| {
+                    self.functions.get(name).is_some_and(|term_table| {
+                        term_table.func_type().input.len() + 1 == f.func_type().input.len()
+                    })
+                });
+                !f.is_hidden()
+                    && !f.is_let_binding()
+                    && (f.func_type().subtype == FunctionSubtype::Constructor
+                        || is_constructor_view)
+                    && self.type_info.is_sort_unionable(f.extraction_output_sort())
+            })
+            .map(|f| self.backend.table_size(f.backend_id))
+            .sum()
+    }
+
+    /// Look up the value stored for `key` in function `name`, if present.
     pub fn lookup_function(&self, name: &str, key: &[Value]) -> Option<Value> {
-        let func = self.functions.get(name).unwrap().backend_id;
+        let func = self.functions.get(name)?.backend_id;
         self.backend.lookup_id(func, key)
     }
 
@@ -1739,39 +2488,62 @@ impl EGraph {
         if pairs.is_empty() {
             return Ok(());
         }
-        let func_id = self
+        let func = self
             .functions
             .get(name)
-            .ok_or_else(|| TypeError::UnboundFunction(name.to_owned(), span!()))?
-            .backend_id;
-        let mut action = egglog_bridge::TableAction::new(&self.backend, func_id);
+            .ok_or_else(|| TypeError::UnboundFunction(name.to_owned(), span!()))?;
+        if func.decl.subtype != FunctionSubtype::Custom
+            || func.func_type.input.len() != 1
+            || func.func_type.input[0].name() != "i64"
+            || func.func_type.output.name() != "i64"
+        {
+            return Err(Error::BackendError(format!(
+                "bulk_set_i64 requires custom function (i64) -> i64, got {name}"
+            )));
+        }
+        let func_id = func.backend_id;
+        let action = egglog_bridge::TableAction::new(&self.backend, func_id);
         let entries: Vec<(Value, Value)> = pairs
             .iter()
             .map(|&(k, v)| (self.base_to_value::<i64>(k), self.base_to_value::<i64>(v)))
             .collect();
-        self.backend.with_execution_state(|state| {
+        self.backend.with_execution_state(None, |state| {
             for (k, v) in entries {
                 action.insert(state, [k, v].into_iter());
             }
         });
-        self.backend.flush_updates();
+        self.backend
+            .flush_updates_checked()
+            .map_err(|e| Error::BackendError(e.to_string()))?;
         Ok(())
     }
 
     /// Set a single entry in a 0-ary or N-ary `i64` function table and flush.
     pub fn set_i64(&mut self, name: &str, keys: &[i64], val: i64) -> Result<(), Error> {
-        let func_id = self
+        let func = self
             .functions
             .get(name)
-            .ok_or_else(|| TypeError::UnboundFunction(name.to_owned(), span!()))?
-            .backend_id;
-        let mut action = egglog_bridge::TableAction::new(&self.backend, func_id);
+            .ok_or_else(|| TypeError::UnboundFunction(name.to_owned(), span!()))?;
+        if func.decl.subtype != FunctionSubtype::Custom
+            || func.func_type.input.len() != keys.len()
+            || !func.func_type.input.iter().all(|s| s.name() == "i64")
+            || func.func_type.output.name() != "i64"
+        {
+            return Err(Error::BackendError(format!(
+                "set_i64 requires custom i64 function with arity {}, got {name}",
+                keys.len()
+            )));
+        }
+        let func_id = func.backend_id;
+        let action = egglog_bridge::TableAction::new(&self.backend, func_id);
         let mut row: Vec<Value> = keys.iter().map(|&k| self.base_to_value::<i64>(k)).collect();
         row.push(self.base_to_value::<i64>(val));
-        self.backend.with_execution_state(|state| {
+        self.backend.with_execution_state(None, |state| {
             action.insert(state, row.into_iter());
         });
-        self.backend.flush_updates();
+        self.backend
+            .flush_updates_checked()
+            .map_err(|e| Error::BackendError(e.to_string()))?;
         Ok(())
     }
 
@@ -1782,6 +2554,71 @@ impl EGraph {
         self.functions.get(name)
     }
 
+    /// Returns the typed child values stored inside a container-sort value.
+    ///
+    /// `sort` must be a container sort and `value` must belong to that sort.
+    pub fn container_inner_values(&self, sort: &ArcSort, value: Value) -> Vec<(ArcSort, Value)> {
+        sort.inner_values(self.backend.container_values(), value)
+    }
+
+    /// Reconstructs a base-sort value into a [`TermDag`].
+    ///
+    /// `sort` must be a base sort and `value` must belong to that sort in this
+    /// e-graph.
+    pub fn reconstruct_base_value(
+        &self,
+        sort: &ArcSort,
+        value: Value,
+        termdag: &mut TermDag,
+    ) -> TermId {
+        sort.reconstruct_termdag_base(self.backend.base_values(), value, termdag)
+    }
+
+    /// Reconstructs a container-sort value from its extracted element terms.
+    ///
+    /// `sort` and `value` must identify a container in this e-graph, and
+    /// `element_terms` must correspond to [`EGraph::container_inner_values`] in
+    /// the same order.
+    pub fn reconstruct_container_value(
+        &self,
+        sort: &ArcSort,
+        value: Value,
+        termdag: &mut TermDag,
+        element_terms: Vec<TermId>,
+    ) -> TermId {
+        sort.reconstruct_termdag_container(
+            self.backend.container_values(),
+            value,
+            termdag,
+            element_terms,
+        )
+    }
+
+    /// Returns `true` if a user-defined command with the given name is
+    /// registered in this e-graph.
+    pub fn has_command(&self, name: &str) -> bool {
+        self.commands.contains_key(name)
+    }
+
+    /// Invoke a registered user-defined command by name, passing the given
+    /// unresolved expression arguments.
+    ///
+    /// This is equivalent to writing `(name args...)` at the top level, but
+    /// callable directly from Rust.  Returns an error if no command with the given
+    /// name is registered.
+    pub fn run_user_defined_command(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Vec<CommandOutput>, Error> {
+        self.run_command(ResolvedNCommand::UserDefined(
+            span!(),
+            name.to_string(),
+            args.to_vec(),
+        ))
+    }
+
+    /// Set the report verbosity level for rule execution output.
     pub fn set_report_level(&mut self, level: ReportLevel) {
         self.backend.set_report_level(level);
     }
@@ -1793,11 +2630,274 @@ impl EGraph {
         self.backend.dump_debug_info();
     }
 
-    /// Get the canonical representation for `val` based on type.
-    pub fn get_canonical_value(&self, val: Value, sort: &ArcSort) -> Value {
-        self.backend
-            .get_canon_repr(val, sort.column_ty(&self.backend))
+    /// Run `f` with a [`FullState`] handle on this EGraph's database
+    /// — the same handle a `:naive` rule's `add_rust_rule_full`
+    /// callback receives. Use to drive name-indexed reads / writes
+    /// (`fs.set`, `fs.add`, `fs.lookup`, `fs.eclass_of`,
+    /// `fs.contains`, `fs.remove`, …) from outside a rule.
+    ///
+    /// # Flush semantics
+    ///
+    /// Pending writes flush once, **after** `f` returns. Two
+    /// consequences:
+    ///
+    /// 1. A `set` / `add` / `remove` inside the closure is *not*
+    ///    visible to a subsequent `lookup` / `contains` / `eclass_of`
+    ///    in the **same** closure. Split write-then-read into separate
+    ///    `update` calls.
+    /// 2. Conversely, batching multiple writes in one closure is the
+    ///    fast path — only one flush + rebuild happens, regardless of
+    ///    how many writes occurred.
+    /// 3. A closure that only reads (e.g. `lookup`, `constructor_enodes`)
+    ///    stages nothing, so the flush is skipped entirely — a read
+    ///    costs no more than a direct backend scan.
+    ///
+    /// # Example
+    /// ```
+    /// use egglog::prelude::*;
+    /// let mut eg = EGraph::default();
+    /// eg.parse_and_run_program(None, "(function f (i64) i64 :no-merge)")?;
+    /// eg.update(|mut fs| fs.set("f", (1_i64,), 42_i64))?;
+    /// let got = eg.update(|fs| fs.lookup("f", 1_i64))?;
+    /// let got: Option<i64> = got.map(|v| eg.value_to_base::<i64>(v));
+    /// assert_eq!(got, Some(42));
+    /// # Ok::<(), egglog::Error>(())
+    /// ```
+    pub fn update<R>(
+        &mut self,
+        f: impl FnOnce(FullState<'_, '_>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        if self.are_proofs_enabled() {
+            return Err(Error::ProofsIncompatibleApi {
+                api: "EGraph::update",
+                reason: "writes inside the closure bypass the proof-encoding pipeline,\n\
+                         so any rule derivations resting on them would be unverifiable.",
+            });
+        }
+        self.update_unchecked(f)
     }
+
+    /// Internal version of [`EGraph::update`] without the proofs
+    /// check. Used by proof-system internals that need to read the
+    /// e-graph while the proof system itself is enabled.
+    pub(crate) fn update_unchecked<R>(
+        &mut self,
+        f: impl FnOnce(FullState<'_, '_>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let registry = self.backend.action_registry().clone();
+        let guard = registry.read().unwrap();
+        let (result, changed) =
+            self.with_execution_state_tracked(|es| f(FullState::wrap(es, &guard, Context::Full)));
+        drop(guard);
+        // A read-only closure stages nothing, so `flush_updates` would only do
+        // a no-op merge plus a spurious timestamp bump and rebuild check. Skip
+        // it unless the closure actually wrote, keeping reads as cheap as a
+        // direct backend scan.
+        if changed {
+            self.backend.flush_updates();
+        }
+        result
+    }
+
+    /// Run a pattern query: bind the variables in `vars` against
+    /// `facts` and return one [`HashMap`] per match, keyed by variable
+    /// name. Values stay raw — convert via [`EGraph::value_to_base`].
+    ///
+    /// With zero vars, returns at most one empty map (so `.len()` is 1
+    /// if the body matched, 0 if it didn't).
+    pub fn query(
+        &mut self,
+        vars: &[(&str, ArcSort)],
+        facts: ast::Facts<String, String>,
+    ) -> Result<Vec<HashMap<String, Value>>, Error> {
+        // Fail fast under proofs — otherwise the failure would
+        // surface through `rust_rule`'s check below with a misleading
+        // api: "rust_rule" in the error message.
+        if self.are_proofs_enabled() {
+            return Err(Error::ProofsIncompatibleApi {
+                api: "EGraph::query",
+                reason: "the underlying rust_rule callback has no proof-encoding validator,\n\
+                         so query matches cannot be verified.",
+            });
+        }
+        use std::sync::{Arc, Mutex};
+        let names: Arc<[String]> = vars.iter().map(|(n, _)| (*n).to_owned()).collect();
+        let results: Arc<Mutex<Vec<HashMap<String, Value>>>> = Arc::new(Mutex::new(Vec::new()));
+        let results_weak = Arc::downgrade(&results);
+        let names_for_cb = names.clone();
+
+        let ruleset = self.parser.symbol_gen.fresh("query_ruleset");
+        prelude::add_ruleset(self, &ruleset)?;
+        // From here on, we OWN the ruleset and the rule and have to
+        // clean them up on every exit path. Run the rest in a closure
+        // and tear down before propagating.
+        let outcome = (|| -> Result<_, Error> {
+            prelude::rust_rule(self, "query", &ruleset, vars, facts, move |_, values| {
+                let arc = results_weak.upgrade().unwrap();
+                let mut results = arc.lock().unwrap();
+                let map: HashMap<String, Value> = names_for_cb
+                    .iter()
+                    .zip(values.iter().copied())
+                    .map(|(n, v)| (n.clone(), v))
+                    .collect();
+                results.push(map);
+                Some(())
+            })?;
+            prelude::run_ruleset(self, &ruleset)?;
+            Ok(())
+        })();
+
+        // Tear the temporary rule + ruleset down whether the body
+        // succeeded or not.
+        if let Some(Ruleset::Rules(rules)) = self.rulesets.swap_remove(&ruleset) {
+            for (_, rule) in rules {
+                self.backend.free_rule(rule.backend_id);
+            }
+        }
+        outcome?;
+
+        let Some(mutex) = Arc::into_inner(results) else {
+            panic!("`results_weak` outlived the callback");
+        };
+        Ok(mutex.into_inner().unwrap())
+    }
+}
+
+pub use crate::api::{ApiError, FromValue, FromValues, IntoValue, IntoValues, RawValues};
+
+/// Build the runtime value backing a resolved `(unstable-fn name)` target.
+///
+/// For table-backed functions, this captures the table action that
+/// `unstable-app` will call later. For primitive targets, this bakes one
+/// dispatch id per runtime context so application can choose the entrypoint
+/// matching the primitive body's current call-site context.
+#[allow(clippy::too_many_arguments)]
+fn resolve_function_container_target_with_context(
+    backend: &egglog_bridge::EGraph,
+    functions: &IndexMap<String, Function>,
+    type_info: &TypeInfo,
+    name: &str,
+    primitive: &core::SpecializedPrimitive,
+    panic_id: ExternalFunctionId,
+    ctx: crate::Context,
+    span: &Span,
+) -> Result<ResolvedFunction, Error> {
+    let Some(target_function) = type_info
+        .get_sorts::<FunctionSort>()
+        .into_iter()
+        .find(|function| function.name() == primitive.output().name())
+    else {
+        return Err(Error::BackendError(format!(
+            "`unstable-fn` output sort `{}` is not a function sort",
+            primitive.output().name()
+        )));
+    };
+
+    let partial_arcsorts: Vec<_> = primitive.input().iter().skip(1).cloned().collect();
+    let remaining_inputs = target_function.inputs();
+    let output = target_function.output();
+
+    let id = if let Some(func) = functions.get(name) {
+        let func_type = type_info.get_func_type(name).ok_or_else(|| {
+            Error::BackendError(format!(
+                "`unstable-fn` references `{name}`, which has no resolved type"
+            ))
+        })?;
+        let expected_inputs = partial_arcsorts
+            .iter()
+            .chain(remaining_inputs)
+            .collect::<Vec<_>>();
+        let inputs_match = func_type.input.len() == expected_inputs.len()
+            && func_type
+                .input
+                .iter()
+                .zip(&expected_inputs)
+                .all(|(actual, expected)| actual.name() == expected.name());
+        if !inputs_match || func_type.output.name() != output.name() {
+            let expected_input_names = expected_inputs
+                .iter()
+                .map(|sort| sort.name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let actual_input_names = func_type
+                .input
+                .iter()
+                .map(|sort| sort.name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Error::BackendError(format!(
+                "`unstable-fn` reference `{name}` expected ({}) -> {}, found ({}) -> {}",
+                expected_input_names,
+                output.name(),
+                actual_input_names,
+                func_type.output.name(),
+            )));
+        }
+
+        let action = egglog_bridge::TableAction::new(backend, func.backend_id);
+        match func_type.subtype {
+            ast::FunctionSubtype::Constructor => ResolvedFunctionId::Constructor(action),
+            ast::FunctionSubtype::Custom => ResolvedFunctionId::Function(action),
+        }
+    } else if let Some(primitives) = type_info.get_prims(name) {
+        let signature: Vec<_> = partial_arcsorts
+            .iter()
+            .chain(remaining_inputs)
+            .chain(once(&output))
+            .cloned()
+            .collect();
+        let candidates: Vec<_> = primitives
+            .iter()
+            .filter(|primitive| primitive.accept(&signature, type_info))
+            .collect();
+        let mut ambiguous_ctx = None;
+        let context_ids = enum_map::EnumMap::from_fn(|runtime_ctx| {
+            let mut ids = candidates
+                .iter()
+                .filter_map(|primitive| primitive.context_ids[runtime_ctx]);
+            // The first `next` finds the candidate for this runtime context;
+            // the second detects whether there is more than one such candidate.
+            match (ids.next(), ids.next()) {
+                (None, _) => None,
+                (Some(id), None) => Some(id),
+                (Some(_), Some(_)) => {
+                    ambiguous_ctx = Some(runtime_ctx);
+                    None
+                }
+            }
+        });
+        if let Some(runtime_ctx) = ambiguous_ctx {
+            return Err(TypeError::AmbiguousPrimitive {
+                name: name.to_owned(),
+                ctx: runtime_ctx,
+                span: span.clone(),
+            }
+            .into());
+        }
+        if !context_ids.iter().any(|(_, id)| id.is_some()) {
+            return Err(TypeError::UnresolvedPrimitive {
+                name: name.to_owned(),
+                ctx,
+                span: span.clone(),
+            }
+            .into());
+        }
+        ResolvedFunctionId::Primitive { context_ids }
+    } else {
+        return Err(TypeError::UnresolvedPrimitive {
+            name: name.to_owned(),
+            ctx,
+            span: span.clone(),
+        }
+        .into());
+    };
+
+    Ok(ResolvedFunction {
+        id,
+        partial_arcsorts,
+        name: name.to_owned(),
+        panic_id,
+    })
 }
 
 struct BackendRule<'a> {
@@ -1805,6 +2905,11 @@ struct BackendRule<'a> {
     entries: HashMap<core::ResolvedAtomTerm, QueryEntry>,
     functions: &'a IndexMap<String, Function>,
     type_info: &'a TypeInfo,
+    /// Whether primitives may read the database. When true the per-phase
+    /// [`crate::Context`] widens from `Pure`/`Write` to `Read`/`Full` (query
+    /// gains reads, action gains reads on top of writes). True for `:naive` /
+    /// `:unsafe-seminaive` rules and a non-seminaive EGraph.
+    requires_read_context: bool,
 }
 
 impl<'a> BackendRule<'a> {
@@ -1812,12 +2917,41 @@ impl<'a> BackendRule<'a> {
         rb: egglog_bridge::RuleBuilder<'a>,
         functions: &'a IndexMap<String, Function>,
         type_info: &'a TypeInfo,
+        requires_read_context: bool,
     ) -> BackendRule<'a> {
         BackendRule {
             rb,
             functions,
             type_info,
+            requires_read_context,
             entries: Default::default(),
+        }
+    }
+
+    /// The [`crate::Context`] that applies when compiling
+    /// primitives on the query side (LHS) of this rule. Under
+    /// seminaive evaluation, queries are pure (no DB reads or
+    /// writes); a `:naive` rule (or `eg.seminaive = false`) widens
+    /// this to [`Context::Read`] so reads from primitives are
+    /// admissible.
+    fn query_context(&self) -> crate::Context {
+        if self.requires_read_context {
+            crate::Context::Read
+        } else {
+            crate::Context::Pure
+        }
+    }
+
+    /// The [`crate::Context`] that applies when compiling
+    /// primitives on the action side (RHS) of this rule. Under
+    /// seminaive, actions may write but not read; a `:naive` rule
+    /// widens to [`Context::Full`] so writes and reads are both
+    /// admissible.
+    fn action_context(&self) -> crate::Context {
+        if self.requires_read_context {
+            crate::Context::Full
+        } else {
+            crate::Context::Write
         }
     }
 
@@ -1844,55 +2978,50 @@ impl<'a> BackendRule<'a> {
         &mut self,
         prim: &core::SpecializedPrimitive,
         args: &[core::ResolvedAtomTerm],
-    ) -> (ExternalFunctionId, Vec<QueryEntry>, ColumnTy) {
+        ctx: crate::Context,
+    ) -> Result<(ExternalFunctionId, Vec<QueryEntry>, ColumnTy), Error> {
+        // The typechecker has already checked that this primitive is
+        // valid in `ctx`; pick the runtime id that stamps the same ctx
+        // onto the state wrapper when invoked.
+        let resolved_id = prim.external_id(ctx);
+
         let mut qe_args = self.args(args);
 
         if prim.name() == "unstable-fn" {
-            let core::ResolvedAtomTerm::Literal(_, Literal::String(ref name)) = args[0] else {
-                panic!("expected string literal after `unstable-fn`")
+            let core::ResolvedAtomTerm::Literal(ref span, Literal::String(ref name)) = args[0]
+            else {
+                return Err(Error::BackendError(
+                    "expected a string literal as the first argument to `unstable-fn`".to_string(),
+                ));
             };
-            let id = if let Some(f) = self.type_info.get_func_type(name) {
-                ResolvedFunctionId::Lookup(egglog_bridge::TableAction::new(
-                    self.rb.egraph(),
-                    self.func(f),
-                ))
-            } else if let Some(possible) = self.type_info.get_prims(name) {
-                let mut ps: Vec<_> = possible.iter().collect();
-                ps.retain(|p| {
-                    self.type_info
-                        .get_sorts::<FunctionSort>()
-                        .into_iter()
-                        .any(|f| {
-                            let types: Vec<_> = prim
-                                .input()
-                                .iter()
-                                .skip(1)
-                                .chain(f.inputs())
-                                .chain([&f.output()])
-                                .cloned()
-                                .collect();
-                            p.accept(&types, self.type_info)
-                        })
-                });
-                assert!(ps.len() == 1, "options for {name}: {ps:?}");
-                ResolvedFunctionId::Prim(ps.into_iter().next().unwrap().1)
-            } else {
-                panic!("no callable for {name}");
-            };
-            let partial_arcsorts = prim.input().iter().skip(1).cloned().collect();
+            // Pre-register a panic id used by `FunctionContainer::apply`
+            // when the wrapped function is applied in a context that
+            // doesn't admit it. Triggered at runtime via the egglog
+            // panic side channel so misuse surfaces as an `Err` from
+            // `run_rules` rather than a thread unwind.
+            let panic_id = self.rb.new_panic(format!(
+                "unstable-fn over `{name}` was applied in a context where its wrapped \
+                 function is not valid for this call site, if in a rule, add :naive."
+            ));
+            let resolved = resolve_function_container_target_with_context(
+                self.rb.egraph(),
+                self.functions,
+                self.type_info,
+                name,
+                prim,
+                panic_id,
+                ctx,
+                span,
+            )?;
 
-            qe_args[0] = self.rb.egraph().base_value_constant(ResolvedFunction {
-                id,
-                partial_arcsorts,
-                name: name.clone(),
-            });
+            qe_args[0] = self.rb.egraph().base_value_constant(resolved);
         }
 
-        (
-            prim.external_id(),
+        Ok((
+            resolved_id,
             qe_args,
             prim.output().column_ty(self.rb.egraph()),
-        )
+        ))
     }
 
     fn args<'b>(
@@ -1902,7 +3031,11 @@ impl<'a> BackendRule<'a> {
         args.into_iter().map(|x| self.entry(x)).collect()
     }
 
-    fn query(&mut self, query: &core::Query<ResolvedCall, ResolvedVar>, include_subsumed: bool) {
+    fn query(
+        &mut self,
+        query: &core::Query<ResolvedCall, ResolvedVar>,
+        include_subsumed: bool,
+    ) -> Result<(), Error> {
         for atom in &query.atoms {
             match &atom.head {
                 ResolvedCall::Func(f) => {
@@ -1915,11 +3048,13 @@ impl<'a> BackendRule<'a> {
                     self.rb.query_table(f, &args, is_subsumed).unwrap();
                 }
                 ResolvedCall::Primitive(p) => {
-                    let (p, args, ty) = self.prim(p, &atom.args);
+                    let ctx = self.query_context();
+                    let (p, args, ty) = self.prim(p, &atom.args, ctx)?;
                     self.rb.query_prim(p, &args, ty).unwrap()
                 }
             }
         }
+        Ok(())
     }
 
     fn actions(&mut self, actions: &core::ResolvedCoreActions) -> Result<(), Error> {
@@ -1939,7 +3074,8 @@ impl<'a> BackendRule<'a> {
                         }
                         ResolvedCall::Primitive(p) => {
                             let name = p.name().to_owned();
-                            let (p, args, ty) = self.prim(p, args);
+                            let ctx = self.action_context();
+                            let (p, args, ty) = self.prim(p, args, ctx)?;
                             let span = span.clone();
                             self.rb.call_external_func(p, &args, ty, move || {
                                 format!("{span}: call of primitive {name} failed")
@@ -2021,6 +3157,8 @@ pub enum Error {
     NotFoundError(#[from] NotFoundError),
     #[error(transparent)]
     TypeError(#[from] TypeError),
+    #[error(transparent)]
+    ApiError(#[from] crate::api::ApiError),
     #[error("Errors:\n{}", ListDisplay(.0, "\n"))]
     TypeErrors(Vec<TypeError>),
     #[error("{}\nCheck failed: \n{}", .1, ListDisplay(.0, "\n"))]
@@ -2043,32 +3181,61 @@ pub enum Error {
     SubsumeMergeError(String, Span),
     #[error("extraction failure: {:?}", .0)]
     ExtractError(String),
+    #[error("{span}\n{error}")]
+    ProofError {
+        span: Span,
+        #[source]
+        error: ProveExistsError,
+    },
     #[error("{1}\n{2}\nShadowing is not allowed, but found {0}")]
     Shadowing(String, Span, Span),
     #[error("{1}\nCommand already exists: {0}")]
     CommandAlreadyExists(String, Span),
+    #[error("{1}\nRule already exists: {0}")]
+    RuleAlreadyExists(String, Span),
+    #[error("{1}\nUnsupported type {0} for input")]
+    UnsupportedInputType(String, Span),
+    #[error("{0}\n{1}")]
+    DesugarError(Span, String),
     #[error("Incorrect format in file '{0}'.")]
     InputFileFormatError(String),
     #[error(
         "Command is not supported by the current proof term encoding implementation.\n\
+         Reason: {reason}\n\
          This typically means the command uses constructs that cannot yet be represented as proof terms.\n\
          Consider disabling proof term encoding for this run or rewriting the command to avoid unsupported features.\n\
          Offending command: {command}"
     )]
-    UnsupportedProofCommand { command: String },
+    UnsupportedProofCommand {
+        command: String,
+        reason: ProofEncodingUnsupportedReason,
+    },
+    #[error(
+        "`{api}` is incompatible with proof mode: {reason} \
+         Disable proofs or make the operation a command in the syntax of the egglog language and use `EGraph::parse_and_run`."
+    )]
+    ProofsIncompatibleApi {
+        api: &'static str,
+        reason: &'static str,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use crate::constraint::SimpleTypeConstraint;
-    use crate::sort::*;
     use crate::*;
+
+    use crate::PureState;
 
     #[derive(Clone)]
     struct InnerProduct {
         vec: ArcSort,
     }
 
+    // `InnerProduct` is pure, so it declares
+    // `State = PureState` and is usable in all
+    // contexts. The Rust type checker enforces that the body only uses
+    // methods available on `PureState`.
     impl Primitive for InnerProduct {
         fn name(&self) -> &str {
             "inner-product"
@@ -2082,24 +3249,46 @@ mod tests {
             )
             .into_box()
         }
+    }
 
-        fn apply(&self, exec_state: &mut ExecutionState<'_>, args: &[Value]) -> Option<Value> {
+    impl PurePrim for InnerProduct {
+        fn apply<'a, 'db>(&self, state: PureState<'a, 'db>, args: &[Value]) -> Option<Value> {
             let mut sum = 0;
-            let vec1 = exec_state
+            let vec1 = state
                 .container_values()
                 .get_val::<VecContainer>(args[0])
                 .unwrap();
-            let vec2 = exec_state
+            let vec2 = state
                 .container_values()
                 .get_val::<VecContainer>(args[1])
                 .unwrap();
             assert_eq!(vec1.data.len(), vec2.data.len());
             for (a, b) in vec1.data.iter().zip(vec2.data.iter()) {
-                let a = exec_state.base_values().unwrap::<i64>(*a);
-                let b = exec_state.base_values().unwrap::<i64>(*b);
+                let a = state.base_values().unwrap::<i64>(*a);
+                let b = state.base_values().unwrap::<i64>(*b);
                 sum += a * b;
             }
-            Some(exec_state.base_values().get::<i64>(sum))
+            Some(state.base_values().get::<i64>(sum))
+        }
+    }
+
+    #[derive(Clone)]
+    struct FullOnly;
+
+    impl Primitive for FullOnly {
+        fn name(&self) -> &str {
+            "full-only"
+        }
+
+        fn get_type_constraints(&self, span: &Span) -> Box<dyn crate::constraint::TypeConstraint> {
+            SimpleTypeConstraint::new(self.name(), vec![I64Sort.to_arcsort()], span.clone())
+                .into_box()
+        }
+    }
+
+    impl FullPrim for FullOnly {
+        fn apply<'a, 'db>(&self, state: FullState<'a, 'db>, _args: &[Value]) -> Option<Value> {
+            Some(state.base_values().get::<i64>(1))
         }
     }
 
@@ -2115,7 +3304,7 @@ mod tests {
                 && s.inner_sorts()[0].name() == I64Sort.name()
         });
 
-        egraph.add_primitive(InnerProduct { vec: int_vec_sort });
+        egraph.add_pure_primitive(InnerProduct { vec: int_vec_sort }, None);
 
         egraph
             .parse_and_run_program(
@@ -2129,6 +3318,236 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn proof_support_accepts_container_sort_declarations() {
+        let mut egraph = EGraph::default();
+        let resolved = egraph
+            .resolve_program(None, "(datatype X (x))\n(sort XPair (Pair X i64))")
+            .unwrap();
+        assert!(program_supports_proofs(&resolved, &egraph.type_info));
+
+        let mut egraph = EGraph::default();
+        let resolved = egraph
+            .resolve_program(None, "(datatype X (x))\n(sort XFn (UnstableFn (X) X))")
+            .unwrap();
+        assert!(program_supports_proofs(&resolved, &egraph.type_info));
+    }
+
+    #[test]
+    fn proof_support_rejects_unstable_fn_primitives_without_validators() {
+        let mut egraph = EGraph::default();
+        let resolved = egraph
+            .resolve_program(
+                None,
+                r#"
+                (datatype X (x))
+                (sort XFn (UnstableFn (X) X))
+                (function id (X) X :merge old)
+                (let f (unstable-fn "id"))
+                "#,
+            )
+            .unwrap();
+        assert!(!program_supports_proofs(&resolved, &egraph.type_info));
+    }
+
+    #[test]
+    fn proof_support_accepts_set_primitive_validators() {
+        let mut egraph = EGraph::default();
+        let resolved = egraph
+            .resolve_program(
+                None,
+                r#"
+                (sort ISet (Set i64))
+                (function Shared () ISet :merge (set-intersect old new))
+
+                (check (= (set-insert (set-empty) 1) (set-of 1)))
+                (check (= (set-remove (set-of 1 2) 2) (set-of 1)))
+                (check (= (set-length (set-of 1 2)) 2))
+                (check (set-contains (set-of 1 2) 1))
+                (check (set-not-contains (set-of 1 2) 3))
+                (check (= (set-union (set-of 1) (set-of 2)) (set-of 1 2)))
+                (check (= (set-diff (set-of 1 2) (set-of 2)) (set-of 1)))
+                (check (= (set-intersect (set-of 1 2) (set-of 2 3)) (set-of 2)))
+                "#,
+            )
+            .unwrap();
+
+        assert!(program_supports_proofs(&resolved, &egraph.type_info));
+    }
+
+    /// `set-get` indexes the runtime value order, which the proof checker
+    /// cannot reproduce from terms, so it has no validator.
+    #[test]
+    fn proof_support_rejects_set_get() {
+        let mut egraph = EGraph::default();
+        let resolved = egraph
+            .resolve_program(
+                None,
+                r#"
+                (sort ISet (Set i64))
+                (check (= (set-get (set-of 1 2) 0) 1))
+                "#,
+            )
+            .unwrap();
+
+        assert!(!program_supports_proofs(&resolved, &egraph.type_info));
+    }
+
+    #[test]
+    fn test_typecheck_expr_with_bindings_and_output_rejects_mismatch() {
+        let mut egraph = EGraph::default();
+        let mut parser = crate::ast::Parser::default();
+        let expr = parser.get_expr_from_string(None, "(+ 1 2)").unwrap();
+
+        let resolved = egraph
+            .typecheck_expr_with_bindings_and_output(
+                &expr,
+                &[],
+                I64Sort.to_arcsort(),
+                Context::Pure,
+            )
+            .unwrap();
+        assert_eq!(resolved.output_type().name(), I64Sort.name());
+
+        let err = egraph
+            .typecheck_expr_with_bindings_and_output(
+                &expr,
+                &[],
+                BoolSort.to_arcsort(),
+                Context::Pure,
+            )
+            .unwrap_err();
+        match err {
+            TypeError::Mismatch {
+                expected, actual, ..
+            } => {
+                assert_eq!(expected.name(), BoolSort.name());
+                assert_eq!(actual.name(), I64Sort.name());
+            }
+            other => panic!("expected mismatch, got {other:?}"),
+        }
+
+        let literal = parser.get_expr_from_string(None, "1").unwrap();
+        let err = egraph
+            .typecheck_expr_with_bindings_and_output(
+                &literal,
+                &[],
+                BoolSort.to_arcsort(),
+                Context::Pure,
+            )
+            .unwrap_err();
+        match err {
+            TypeError::Mismatch {
+                expected, actual, ..
+            } => {
+                assert_eq!(expected.name(), BoolSort.name());
+                assert_eq!(actual.name(), I64Sort.name());
+            }
+            other => panic!("expected literal mismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_typecheck_expr_with_bindings_and_output_uses_explicit_bindings() {
+        let mut egraph = EGraph::default();
+        let mut parser = crate::ast::Parser::default();
+        let expr = parser.get_expr_from_string(None, "(+ x 2)").unwrap();
+        let bindings = vec![("x".to_string(), span!(), I64Sort.to_arcsort())];
+
+        let resolved = egraph
+            .typecheck_expr_with_bindings_and_output(
+                &expr,
+                &bindings,
+                I64Sort.to_arcsort(),
+                Context::Pure,
+            )
+            .unwrap();
+
+        assert_eq!(resolved.output_type().name(), I64Sort.name());
+    }
+
+    #[test]
+    fn test_typecheck_expr_with_bindings_and_output_uses_context() {
+        let mut egraph = EGraph::default();
+        egraph.add_full_primitive(FullOnly, None);
+        let mut parser = crate::ast::Parser::default();
+        let expr = parser.get_expr_from_string(None, "(full-only)").unwrap();
+
+        let resolved = egraph
+            .typecheck_expr_with_bindings_and_output(
+                &expr,
+                &[],
+                I64Sort.to_arcsort(),
+                Context::Full,
+            )
+            .unwrap();
+        assert_eq!(resolved.output_type().name(), I64Sort.name());
+
+        let err = egraph
+            .typecheck_expr_with_bindings_and_output(
+                &expr,
+                &[],
+                I64Sort.to_arcsort(),
+                Context::Pure,
+            )
+            .unwrap_err();
+        match err {
+            TypeError::UnboundFunction(name, _) => assert_eq!(name, "full-only"),
+            other => panic!("expected unbound function, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_typecheck_expr_with_bindings_and_output_rejects_duplicate_bindings() {
+        let mut egraph = EGraph::default();
+        let mut parser = crate::ast::Parser::default();
+        let expr = parser.get_expr_from_string(None, "x").unwrap();
+        let bindings = vec![
+            ("x".to_string(), span!(), I64Sort.to_arcsort()),
+            ("x".to_string(), span!(), BoolSort.to_arcsort()),
+        ];
+
+        let err = egraph
+            .typecheck_expr_with_bindings_and_output(
+                &expr,
+                &bindings,
+                I64Sort.to_arcsort(),
+                Context::Pure,
+            )
+            .unwrap_err();
+
+        match err {
+            TypeError::AlreadyDefined(name, _) => assert_eq!(name, "x"),
+            other => panic!("expected duplicate binding, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_typecheck_expr_with_bindings_and_output_rewrites_globals() {
+        let mut egraph = EGraph::default();
+        egraph.parse_and_run_program(None, "(let $x 1)").unwrap();
+        let mut parser = crate::ast::Parser::default();
+        let expr = parser.get_expr_from_string(None, "$x").unwrap();
+
+        let resolved = egraph
+            .typecheck_expr_with_bindings_and_output(
+                &expr,
+                &[],
+                I64Sort.to_arcsort(),
+                Context::Read,
+            )
+            .unwrap();
+
+        match resolved {
+            ResolvedExpr::Call(_, ResolvedCall::Func(func), children) => {
+                assert_eq!(func.name, "$x");
+                assert!(children.is_empty());
+                assert_eq!(func.output.name(), I64Sort.name());
+            }
+            other => panic!("expected global function call rewrite, got {other:?}"),
+        }
+    }
+
     // Test that an `EGraph` is `Send` & `Sync`
     #[test]
     fn test_egraph_send_sync() {
@@ -2140,6 +3559,26 @@ mod tests {
         }
         let egraph = EGraph::default();
         assert!(is_send(&egraph) && is_sync(&egraph));
+    }
+
+    #[test]
+    fn test_extension_state_clones_and_restores_with_egraph() {
+        let mut egraph = EGraph::default();
+        assert_eq!(egraph.extension_state::<usize>(), None);
+        assert_eq!(egraph.clone().extension_state::<usize>(), None);
+
+        *egraph.extension_state_or_default::<usize>() = 1;
+
+        let mut cloned = egraph.clone();
+        assert_eq!(cloned.extension_state::<usize>(), Some(&1));
+        *cloned.extension_state_or_default::<usize>() = 2;
+        assert_eq!(egraph.extension_state::<usize>(), Some(&1));
+
+        egraph.push();
+        *egraph.extension_state_or_default::<usize>() = 3;
+        egraph.pop().unwrap();
+
+        assert_eq!(egraph.extension_state::<usize>(), Some(&1));
     }
 
     fn get_function(egraph: &EGraph, name: &str) -> Function {
@@ -2164,13 +3603,13 @@ mod tests {
                 r#"
                 (datatype Math)
                 (constructor container (Math) Math)
-                (constructor exp () Math :cost 100)
+                (constructor expensive () Math :cost 100)
                 (constructor cheap () Math)
                 (constructor cheap-1 () Math)
                 ; we make the container cheap so that it will be extracted if possible, but then we mark it as subsumed
-                ; so the (exp) expr should be extracted instead
+                ; so the (expensive) expr should be extracted instead
                 (let res (container (cheap)))
-                (union res (exp))
+                (union res (expensive))
                 (cheap)
                 (cheap-1)
                 (subsume (container (cheap)))
@@ -2203,7 +3642,7 @@ mod tests {
                 "#,
             )
             .unwrap();
-        assert_eq!(outputs[0].to_string(), "(exp)\n");
+        assert_eq!(outputs[0].to_string(), "(expensive)\n");
     }
 
     #[test]
@@ -2217,9 +3656,9 @@ mod tests {
                 r#"
                 (datatype Math)
                 (constructor container (Math) Math)
-                (constructor exp () Math :cost 100)
+                (constructor expensive () Math :cost 100)
                 (constructor cheap () Math)
-                (exp)
+                (expensive)
                 (let x (cheap))
                 (subsume (cheap))
                 "#,
@@ -2232,7 +3671,7 @@ mod tests {
             .parse_and_run_program(
                 None,
                 r#"
-                (union (exp) x)
+                (union (expensive) x)
                 "#,
             )
             .unwrap();
@@ -2249,6 +3688,102 @@ mod tests {
                 "#,
             )
             .unwrap();
-        assert_eq!(res[0].to_string(), "(exp)\n");
+        assert_eq!(res[0].to_string(), "(expensive)\n");
+    }
+
+    #[test]
+    fn test_run_undefined_ruleset_errors() {
+        let mut egraph = EGraph::default();
+        let err = egraph
+            .parse_and_run_program(None, "(ruleset test)\n(run test2 1)")
+            .unwrap_err();
+        assert!(matches!(err, Error::NoSuchRuleset(name, _) if name == "test2"));
+    }
+
+    #[test]
+    fn test_duplicate_rule_name_errors() {
+        let err = EGraph::default()
+            .parse_and_run_program(
+                None,
+                "(relation foo (i64))
+                 (rule ((foo x)) ((foo (+ x 1))) :name \"r\")
+                 (rule ((foo x)) ((foo (+ x 2))) :name \"r\")",
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::RuleAlreadyExists(..)));
+    }
+
+    #[test]
+    fn test_extract_negative_variants_errors() {
+        let err = EGraph::default()
+            .parse_and_run_program(
+                None,
+                "(sort Math)(constructor Num (i64) Math)(let x (Num 5))(extract x -1)",
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::ExtractError(..)));
+    }
+
+    #[test]
+    fn test_input_missing_file_errors() {
+        let err = EGraph::default()
+            .parse_and_run_program(
+                None,
+                "(function edge (i64) i64 :merge old)(input edge \"/no/such/file_xyz\")",
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::IoError(..)));
+    }
+
+    /// Regression test: `SymbolGen::fresh` minted colliding names for
+    /// different hints (e.g. hint "x" at count 11 and hint "x1" at count 1
+    /// both produce "@x11"). Two distinct globals sharing one minted name
+    /// were then conflated while compiling an action, silently binding a
+    /// global to the wrong term.
+    #[test]
+    fn test_fresh_name_collision_globals() {
+        let mut egraph = EGraph::default();
+        // Each `(or2 x y)` command consumes one `fresh("x")`. After the ten
+        // `t` commands (plus the definition of `x` itself), the minted name
+        // for a fresh "x" is "@x11". Global `x1` has only been minted once
+        // (by its own definition), so minting for it also produces "@x11".
+        // The final command references both globals, conflating them.
+        egraph
+            .parse_and_run_program(
+                None,
+                r#"
+                (sort B)
+                (constructor var (String) B)
+                (constructor and2 (B B) B)
+                (constructor or2 (B B) B)
+                (let x (var "x"))
+                (let y (var "y"))
+                (let t1 (or2 x y))
+                (let t2 (or2 x y))
+                (let t3 (or2 x y))
+                (let t4 (or2 x y))
+                (let t5 (or2 x y))
+                (let t6 (or2 x y))
+                (let t7 (or2 x y))
+                (let t8 (or2 x y))
+                (let t9 (or2 x y))
+                (let t10 (or2 x y))
+                (let x1 (var "x1"))
+                (let out (and2 x x1))
+                "#,
+            )
+            .unwrap();
+
+        // `out` must equal the term it was bound to. With the name
+        // collision, the last action was miscompiled as
+        // `(set (out) (and2 (x1) (x1)))`, so this check failed.
+        egraph
+            .parse_and_run_program(
+                None,
+                r#"
+                (check (= out (and2 (var "x") x1)))
+                "#,
+            )
+            .unwrap();
     }
 }

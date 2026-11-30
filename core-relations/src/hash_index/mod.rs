@@ -1,29 +1,42 @@
 //! Hash-based secondary indexes.
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
+    cmp,
     hash::{Hash, Hasher},
     mem,
-    sync::{Arc, Mutex},
+    sync::{Mutex, OnceLock},
 };
 
-use crate::numeric_id::{IdVec, NumericId, define_id};
-use egglog_concurrency::{Notification, ReadOptimizedLock};
+use crate::{
+    common::IndexMap,
+    numeric_id::{IdVec, NumericId, define_id},
+};
+use egglog_concurrency::{ReadOptimizedLock, ThreadPool};
 use hashbrown::HashTable;
+use indexmap::map::Entry;
 use once_cell::sync::Lazy;
-use rayon::iter::ParallelIterator;
 use rustc_hash::FxHasher;
+use smallvec::SmallVec;
 
 use crate::{
     OffsetRange, Subset,
-    common::{HashMap, IndexMap, ShardData, ShardId, Value},
+    common::{ShardData, ShardId, Value},
     offsets::{RowId, SortedOffsetSlice, SubsetRef},
+    parallel,
     parallel_heuristics::parallelize_index_construction,
     pool::{Pooled, with_pool_set},
-    row_buffer::{RowBuffer, TaggedRowBuffer},
+    row_buffer::{RowBuffer, RowSink, TaggedRowBuffer},
     table_spec::{ColumnId, Generation, Offset, TableVersion, WrappedTableRef},
 };
 
 #[cfg(test)]
 mod tests;
+
+mod radix_sort;
+
+#[doc(hidden)]
+pub mod bench_support;
 
 #[derive(Clone)]
 pub(crate) struct TableEntry<T> {
@@ -40,6 +53,36 @@ pub(crate) struct Index<TI> {
     table: TI,
 }
 
+/// A stable position for one key within a frozen index.
+///
+/// Positions are scoped to the exact index that produced them. They may be
+/// retained while that index is only read. Existing positions also survive an
+/// append-only incremental refresh, but a clear/full rebuild invalidates every
+/// position. The two components are deliberately private so callers cannot
+/// manufacture positions belonging to another index.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct IndexPosition {
+    shard: u32,
+    slot: u32,
+}
+
+impl IndexPosition {
+    fn new(shard: ShardId, slot: usize) -> Self {
+        Self {
+            shard: u32::try_from(shard.index()).expect("index shard exceeds u32::MAX"),
+            slot: u32::try_from(slot).expect("index shard contains more than u32::MAX keys"),
+        }
+    }
+
+    pub(crate) fn shard(self) -> usize {
+        self.shard as usize
+    }
+
+    pub(crate) fn slot(self) -> usize {
+        self.slot as usize
+    }
+}
+
 impl<TI: IndexBase> Index<TI> {
     pub(crate) fn new(key: Vec<ColumnId>, table: TI) -> Self {
         Index {
@@ -54,7 +97,7 @@ impl<TI: IndexBase> Index<TI> {
 
     /// Get the nonempty subset of rows associated with this key, if there is
     /// one.
-    pub(crate) fn get_subset<'a>(&'a self, key: &'a TI::Key) -> Option<SubsetRef<'a>> {
+    pub(crate) fn get_subset<'a>(&'a self, key: &TI::Key) -> Option<SubsetRef<'a>> {
         self.table.get_subset(key)
     }
 
@@ -62,19 +105,47 @@ impl<TI: IndexBase> Index<TI> {
         table.version() != self.updated_to
     }
 
+    /// Physical rows that [`Index::refresh`] would scan for a table at `current`.
+    pub(crate) fn stale_rows(&self, current: TableVersion) -> usize {
+        if current.major == self.updated_to.major {
+            current
+                .minor
+                .index()
+                .saturating_sub(self.updated_to.minor.index())
+        } else {
+            current.minor.index()
+        }
+    }
+
     pub(crate) fn refresh(&mut self, table: WrappedTableRef) {
         let cur_version = table.version();
         if cur_version == self.updated_to {
             return;
         }
-        let subset = if cur_version.major != self.updated_to.major {
+        let is_full = cur_version.major != self.updated_to.major;
+        let subset = if is_full {
             self.table.clear();
             table.all()
         } else {
             table.updates_since(self.updated_to.minor)
         };
+        // Three ways to fold `subset` into the index; all produce the same result (each value's
+        // rows sorted ascending and de-duplicated) but trade fixed overhead against throughput:
+        //
+        // * `merge_parallel` shards the rows across worker threads. It handles both full and
+        //   incremental refreshes (it appends to whatever is already indexed), but the thread
+        //   coordination only pays off once `subset` clears the size cutoff.
+        // * `rebuild_full` is the serial bulk path for a full rebuild: it sorts all (value, row)
+        //   pairs and sizes each key's subset in a single allocation, avoiding the repeated
+        //   regrowth of the row-at-a-time path. It assumes an empty index, so it is only valid
+        //   right after the major-version `clear()` above.
+        // * `refresh_serial` scans in batches and inserts one row at a time into the existing
+        //   index. Lowest fixed cost, and the only path suited to merging a small incremental
+        //   delta into the index's prior contents.
         if parallelize_index_construction(subset.size()) {
             self.table.merge_parallel(&self.key, table, subset.as_ref());
+        } else if is_full {
+            self.table.rebuild_full(&self.key, table, subset.as_ref());
         } else {
             self.refresh_serial(table, subset);
         }
@@ -103,12 +174,45 @@ impl<TI: IndexBase> Index<TI> {
         }
     }
 
-    pub(crate) fn for_each(&self, f: impl FnMut(&TI::Key, SubsetRef)) {
-        self.table.for_each(f);
+    /// Return the number of physical shards in this index.
+    pub(crate) fn shard_count(&self) -> usize {
+        self.table.shard_count()
+    }
+
+    /// Return the number of distinct keys stored in one physical shard.
+    pub(crate) fn shard_len(&self, shard: usize) -> usize {
+        self.table.shard_len(shard)
     }
 
     pub(crate) fn len(&self) -> usize {
         self.table.len()
+    }
+}
+
+impl<TI: PositionedIndexBase> Index<TI> {
+    /// Get a key's execution-stable position along with its nonempty subset.
+    pub(crate) fn get_subset_positioned<'a>(
+        &'a self,
+        key: &TI::Key,
+    ) -> Option<(IndexPosition, SubsetRef<'a>)> {
+        self.table.get_subset_positioned(key)
+    }
+
+    /// Visit every key together with its execution-stable position.
+    pub(crate) fn for_each_positioned<'a>(
+        &'a self,
+        f: impl FnMut(IndexPosition, &'a TI::Key, SubsetRef<'a>),
+    ) {
+        self.table.for_each_positioned(f);
+    }
+
+    /// Visit one physical shard together with each key's stable position.
+    pub(crate) fn for_each_shard_positioned<'a>(
+        &'a self,
+        shard: usize,
+        f: impl FnMut(IndexPosition, &'a TI::Key, SubsetRef<'a>),
+    ) {
+        self.table.for_each_shard_positioned(shard, f);
     }
 }
 
@@ -154,17 +258,170 @@ pub(crate) trait IndexBase {
     fn add_row(&mut self, key: &Self::WriteKey, row: RowId);
     /// Merge the contents of the [`TaggedRowBuffer`] into the table.
     fn merge_rows(&mut self, buf: &TaggedRowBuffer);
-    /// Call `f` over the elements of the index.
-    fn for_each(&self, f: impl FnMut(&Self::Key, SubsetRef));
+    /// The number of physical shards in the index.
+    fn shard_count(&self) -> usize;
+    /// The number of distinct keys in one physical shard.
+    fn shard_len(&self, shard: usize) -> usize;
     /// The number of keys in the index.
     fn len(&self) -> usize;
 
     fn merge_parallel(&mut self, cols: &[ColumnId], table: WrappedTableRef, subset: SubsetRef);
+
+    /// Bulk-rebuild this index from scratch (called on major version change after clear()).
+    /// The default implementation batches via `scan_project`+`merge_rows`. Implementations
+    /// can override this for more efficient bulk construction.
+    fn rebuild_full(&mut self, cols: &[ColumnId], table: WrappedTableRef, subset: SubsetRef) {
+        let mut buf = TaggedRowBuffer::new(cols.len());
+        let mut cur = Offset::new(0);
+        loop {
+            buf.clear();
+            if let Some(next) = table.scan_project(subset, cols, cur, 1024, &[], &mut buf) {
+                cur = next;
+                self.merge_rows(&buf);
+            } else {
+                self.merge_rows(&buf);
+                break;
+            }
+        }
+    }
+}
+
+/// Read-only index operations that also expose a stable per-index key position.
+///
+/// Implementations may choose different physical slot schemes. Positions only
+/// need to remain stable while the index is frozen; callers must treat them as
+/// opaque tokens belonging to the exact index that returned them.
+pub(crate) trait PositionedIndexBase: IndexBase {
+    fn get_subset_positioned<'a>(
+        &'a self,
+        key: &Self::Key,
+    ) -> Option<(IndexPosition, SubsetRef<'a>)>;
+
+    fn for_each_positioned<'a>(
+        &'a self,
+        f: impl FnMut(IndexPosition, &'a Self::Key, SubsetRef<'a>),
+    );
+
+    fn for_each_shard_positioned<'a>(
+        &'a self,
+        shard: usize,
+        f: impl FnMut(IndexPosition, &'a Self::Key, SubsetRef<'a>),
+    );
 }
 
 struct ColumnIndexShard {
+    /// It's important that table is implemented using IndexMap instead of the more efficient
+    /// HashMap because we want stable enumeration order.
     table: Pooled<IndexMap<Value, BufferedSubset>>,
     subsets: SubsetBuffer,
+}
+
+struct ColumnIndexPairSink {
+    pairs: Vec<(Value, RowId)>,
+}
+
+impl ColumnIndexPairSink {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            pairs: Vec::with_capacity(capacity),
+        }
+    }
+}
+
+impl RowSink for ColumnIndexPairSink {
+    fn add_row(&mut self, row_id: RowId, keys: &[Value]) {
+        for (i, key) in keys.iter().enumerate() {
+            // A value repeated across covered columns maps the row only once.
+            if !keys[..i].contains(key) {
+                self.pairs.push((*key, row_id));
+            }
+        }
+    }
+}
+
+struct SortedIndexChunk {
+    /// Ordered by (physical shard, value, row id) and de-duplicated.
+    pairs: Vec<(Value, RowId)>,
+    /// Each physical shard owns one contiguous range in `pairs`.
+    shard_ranges: IdVec<ShardId, std::ops::Range<usize>>,
+}
+
+fn value_shard_id(shard_data: ShardData, value: Value) -> ShardId {
+    let mut hasher = FxHasher::default();
+    value.hash(&mut hasher);
+    shard_data.shard_id(hasher.finish())
+}
+
+fn sort_index_chunk(mut pairs: Vec<(Value, RowId)>, shard_data: ShardData) -> SortedIndexChunk {
+    if pairs.is_empty() {
+        let mut shard_ranges = IdVec::with_capacity(shard_data.n_shards());
+        shard_ranges.resize_with(shard_data.n_shards(), || 0..0);
+        return SortedIndexChunk {
+            pairs,
+            shard_ranges,
+        };
+    }
+
+    // The scan emits rows in RowId order. The stable value radix sort therefore
+    // produces (Value, RowId) order without a RowId pass.
+    let original_len = pairs.len();
+    let mut scratch = vec![(Value::new_const(0), RowId::new_const(0)); original_len];
+    radix_sort_slice_by_value(&mut pairs, &mut scratch);
+    pairs.dedup();
+
+    // A final stable counting pass by physical shard turns each shard's values
+    // into one contiguous run while preserving (Value, RowId) order within it.
+    let mut counts = vec![0usize; shard_data.n_shards()];
+    for &(value, _) in &pairs {
+        counts[value_shard_id(shard_data, value).index()] += 1;
+    }
+    let mut starts = counts;
+    let mut prefix = 0;
+    for count in &mut starts {
+        let size = *count;
+        *count = prefix;
+        prefix += size;
+    }
+    let mut next = starts.clone();
+    for &pair in &pairs {
+        let shard = value_shard_id(shard_data, pair.0).index();
+        scratch[next[shard]] = pair;
+        next[shard] += 1;
+    }
+    scratch.truncate(pairs.len());
+    mem::swap(&mut pairs, &mut scratch);
+
+    let mut shard_ranges = IdVec::with_capacity(shard_data.n_shards());
+    for (start, end) in starts.into_iter().zip(next) {
+        shard_ranges.push(start..end);
+    }
+    SortedIndexChunk {
+        pairs,
+        shard_ranges,
+    }
+}
+
+const MIN_COARSE_INDEX_SCAN_ROWS: usize = 256;
+// Below this worker count, the radix-sort setup costs more than it saves over
+// the existing fine-grained scan-and-split path.
+const MIN_COARSE_INDEX_SCAN_THREADS: usize = 8;
+
+fn coarse_index_scan_partition_size(scan_size: usize, workers: usize) -> usize {
+    scan_size
+        .div_ceil(workers.max(1))
+        .max(MIN_COARSE_INDEX_SCAN_ROWS)
+}
+
+fn subset_partition<'a>(subset: SubsetRef<'a>, start: usize, end: usize) -> SubsetRef<'a> {
+    debug_assert!(start <= end);
+    debug_assert!(end <= subset.size());
+    match subset {
+        SubsetRef::Dense(range) => SubsetRef::Dense(OffsetRange::new(
+            RowId::from_usize(range.start.index() + start),
+            RowId::from_usize(range.start.index() + end),
+        )),
+        SubsetRef::Sparse(rows) => SubsetRef::Sparse(rows.subslice(start, end)),
+    }
 }
 
 impl Clone for ColumnIndexShard {
@@ -172,6 +429,36 @@ impl Clone for ColumnIndexShard {
         ColumnIndexShard {
             table: Pooled::cloned(&self.table),
             subsets: self.subsets.clone(),
+        }
+    }
+}
+
+impl ColumnIndexShard {
+    fn merge_sorted_pairs(&mut self, pairs: &[(Value, RowId)]) {
+        let mut start = 0;
+        while start < pairs.len() {
+            let key = pairs[start].0;
+            let mut end = start + 1;
+            while end < pairs.len() && pairs[end].0 == key {
+                end += 1;
+            }
+            let run = &pairs[start..end];
+            match self.table.entry(key) {
+                Entry::Occupied(mut occupied) => {
+                    // SAFETY: every sparse subset in this table comes from
+                    // `self.subsets`, and source partitions are consumed in
+                    // ascending RowId order.
+                    unsafe {
+                        occupied
+                            .get_mut()
+                            .merge_sorted_pairs(run, &mut self.subsets);
+                    }
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(buffered_subset_from_sorted_pairs(run, &mut self.subsets));
+                }
+            }
+            start = end;
         }
     }
 }
@@ -204,9 +491,13 @@ impl IndexBase for ColumnIndex {
         shard.table.get(key).map(|x| x.as_ref(&shard.subsets))
     }
     fn add_row(&mut self, vals: &[Value], row: RowId) {
-        // SAFETY: everything in `table` comes from `subsets`.
-        for key in vals {
+        for (i, key) in vals.iter().enumerate() {
+            // A value repeated across this row's covered columns maps the row in only once.
+            if vals[..i].contains(key) {
+                continue;
+            }
             let shard = self.shard_data.get_shard_mut(key, &mut self.shards);
+            // SAFETY: everything in `table` comes from `subsets`.
             unsafe {
                 shard
                     .table
@@ -221,49 +512,102 @@ impl IndexBase for ColumnIndex {
             self.add_row(key, src_id);
         }
     }
-    fn for_each(&self, mut f: impl FnMut(&Self::Key, SubsetRef)) {
-        for (subsets, (k, v)) in self
-            .shards
-            .iter()
-            .flat_map(|(_, shard)| shard.table.iter().map(|x| (&shard.subsets, x)))
-        {
-            f(k, v.as_ref(subsets));
-        }
+
+    fn shard_count(&self) -> usize {
+        self.shards.len()
     }
+
+    fn shard_len(&self, shard: usize) -> usize {
+        self.shards[ShardId::from_usize(shard)].table.len()
+    }
+
     fn len(&self) -> usize {
         self.shards.iter().map(|(_, shard)| shard.table.len()).sum()
     }
 
     fn merge_parallel(&mut self, cols: &[ColumnId], table: WrappedTableRef, subset: SubsetRef) {
-        const BATCH_SIZE: usize = 1024;
         let shard_data = self.shard_data;
-        let mut queues = IdVec::<ShardId, Mutex<Vec<(RowId, TaggedRowBuffer)>>>::with_capacity(
-            shard_data.n_shards(),
-        );
-        queues.resize_with(shard_data.n_shards(), || {
-            Mutex::new(Vec::with_capacity((subset.size() / BATCH_SIZE) + 1))
-        });
-        let split_buf = |buf: TaggedRowBuffer| {
-            let mut split = IdVec::<ShardId, TaggedRowBuffer>::default();
-            split.resize_with(shard_data.n_shards(), || TaggedRowBuffer::new(1));
-            for (row_id, keys) in buf.non_stale() {
-                for key in keys {
-                    shard_data
-                        .get_shard_mut(*key, &mut split)
-                        .add_row(row_id, &[*key]);
-                }
-            }
-            for (shard_id, buf) in split.drain() {
-                if buf.is_empty() {
-                    continue;
-                }
-                let first = buf.get_row(RowId::new(0)).0;
-                queues[shard_id].lock().unwrap().push((first, buf));
-            }
-        };
+        let workers = parallel::current_num_threads();
+        let use_coarse_scan = workers >= MIN_COARSE_INDEX_SCAN_THREADS;
+        let partition_size = coarse_index_scan_partition_size(subset.size(), workers);
+        let n_partitions = subset.size().div_ceil(partition_size);
 
-        run_in_thread_pool_and_block(&THREAD_POOL, || {
-            rayon::in_place_scope(|inner| {
+        run_in_index_thread_pool(|| {
+            if use_coarse_scan {
+                // A fixed slot per logical partition transfers ownership of
+                // each sorted backing vector out of its producer task. After
+                // the scope joins, shard workers can borrow their contiguous
+                // ranges directly without Arc ownership or another copy.
+                let chunks = (0..n_partitions)
+                    .map(|_| OnceLock::new())
+                    .collect::<Vec<OnceLock<SortedIndexChunk>>>();
+                egglog_concurrency::scope(|inner| {
+                    for (partition_id, start) in
+                        (0..subset.size()).step_by(partition_size).enumerate()
+                    {
+                        let end = cmp::min(start + partition_size, subset.size());
+                        let partition = subset_partition(subset, start, end);
+                        let slot = &chunks[partition_id];
+                        inner.spawn(move |_| {
+                            let capacity = partition.size().saturating_mul(cols.len());
+                            let mut sink = ColumnIndexPairSink::with_capacity(capacity);
+                            let next = table.scan_project(
+                                partition,
+                                cols,
+                                Offset::new(0),
+                                usize::MAX,
+                                &[],
+                                &mut sink,
+                            );
+                            debug_assert!(next.is_none());
+                            slot.set(sort_index_chunk(sink.pairs, shard_data))
+                                .unwrap_or_else(|_| unreachable!("partition slot set twice"));
+                        });
+                    }
+                });
+                parallel::for_each_id_vec_mut(&mut self.shards, |shard_id, shard| {
+                    for slot in &chunks {
+                        let chunk = slot
+                            .get()
+                            .expect("all index scan partitions completed before population");
+                        let range = chunk.shard_ranges[shard_id].clone();
+                        shard.merge_sorted_pairs(&chunk.pairs[range]);
+                    }
+                });
+                return;
+            }
+
+            const BATCH_SIZE: usize = 1024;
+            let mut queues = IdVec::<ShardId, Mutex<Vec<(RowId, TaggedRowBuffer)>>>::with_capacity(
+                shard_data.n_shards(),
+            );
+            queues.resize_with(shard_data.n_shards(), || {
+                Mutex::new(Vec::with_capacity((subset.size() / BATCH_SIZE) + 1))
+            });
+            let split_buf = |buf: TaggedRowBuffer| {
+                let mut split = IdVec::<ShardId, TaggedRowBuffer>::default();
+                split.resize_with(shard_data.n_shards(), || TaggedRowBuffer::new(1));
+                for (row_id, keys) in buf.iter() {
+                    for (i, key) in keys.iter().enumerate() {
+                        // Match `add_row`: a value repeated across this row's covered columns is
+                        // recorded once, so a value's subset never holds a duplicate row id.
+                        if keys[..i].contains(key) {
+                            continue;
+                        }
+                        shard_data
+                            .get_shard_mut(*key, &mut split)
+                            .add_row(row_id, &[*key]);
+                    }
+                }
+                for (shard_id, buf) in split.drain() {
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    let first = buf.get_row(RowId::new(0)).0;
+                    queues[shard_id].lock().unwrap().push((first, buf));
+                }
+            };
+            egglog_concurrency::scope(|inner| {
                 let mut cur = Offset::new(0);
                 loop {
                     let mut buf = TaggedRowBuffer::new(cols.len());
@@ -278,14 +622,12 @@ impl IndexBase for ColumnIndex {
                     }
                 }
             });
-
-            self.shards.par_iter_mut().for_each(|(shard_id, shard)| {
-                use indexmap::map::Entry;
+            parallel::for_each_id_vec_mut(&mut self.shards, |shard_id, shard| {
                 // Sort the vector by start row id to ensure we populate subsets in sorted order.
                 let mut vec = queues[shard_id].lock().unwrap();
                 vec.sort_by_key(|(start, _)| *start);
                 for (_, buf) in vec.drain(..) {
-                    for (row_id, key) in buf.non_stale() {
+                    for (row_id, key) in buf.iter() {
                         debug_assert_eq!(key.len(), 1);
                         match shard.table.entry(key[0]) {
                             Entry::Occupied(mut occ) => {
@@ -303,43 +645,193 @@ impl IndexBase for ColumnIndex {
             });
         });
     }
+
+    /// Sort-based full rebuild: collect all (value, row_id) pairs, sort by (value, row_id),
+    /// then build each key's subset with a single pre-sized allocation. Compared to `merge_rows`,
+    /// this eliminates the doubling memmoves from `push_vec` that occur in the row-at-a-time `add_row` path.
+    ///
+    /// Supports multiple columns (e.g. rebuild_index covering all value columns): each value
+    /// maps to the union of rows containing it in any of the covered columns.
+    fn rebuild_full(&mut self, cols: &[ColumnId], table: WrappedTableRef, subset: SubsetRef) {
+        // Collect each column into its own contiguous block, still in RowId-ascending scan
+        // order. `bounds[b]..bounds[b + 1]` delimits column `b`'s block; the number of columns
+        // is tiny, so it stays inline.
+        let rows = subset.size();
+        let mut pairs: Pooled<Vec<(Value, RowId)>> = with_pool_set(|ps| ps.get());
+        pairs.reserve(rows * cols.len());
+        let mut bounds: SmallVec<[usize; 8]> = SmallVec::new();
+        bounds.push(0);
+        for &col in cols {
+            table.collect_col_pairs(subset, col, &mut pairs);
+            bounds.push(pairs.len());
+        }
+
+        // Value-only sort each block. Since each block arrives RowId-ascending and the sort is
+        // stable, the block ends up ordered by (Value, RowId) without any RowId pass.
+        let mut scratch: Pooled<Vec<(Value, RowId)>> = with_pool_set(|ps| ps.get());
+        scratch.resize(rows, (Value::new_const(0), RowId::new_const(0)));
+        for b in 0..cols.len() {
+            radix_sort_slice_by_value(&mut pairs[bounds[b]..bounds[b + 1]], &mut scratch);
+        }
+
+        if cols.len() == 1 {
+            // A single column needs no merge: its block is already (Value, RowId)-sorted, and a
+            // row has one value per column so there are no duplicates.
+            self.build_subsets_from_sorted(&pairs);
+            return;
+        }
+
+        // Multiple columns: merge the sorted blocks with a balanced (tournament) two-way merge.
+        // Each merge drops duplicate (Value, RowId) pairs -- a value appearing in several of a
+        // row's columns -- and dedup composes through the tree, so the result is
+        // (Value, RowId)-sorted and unique without ever sorting by RowId. Halving the number of
+        // runs each round makes this O(n log k) rather than the O(n*k) of a left fold (whose
+        // growing accumulator is re-copied every step), which matters for wide tables.
+        let merged = merge_sorted_blocks_dedup(pairs, &bounds);
+        self.build_subsets_from_sorted(&merged);
+    }
 }
 
-/// This function is an alternative for [`rayon::ThreadPool::install`] that doesn't steal work from
-/// the callee's current thread pool while waiting for `f` to finish.
-///
-/// We do this to avoid deadlocks. The whole purpose of using a separate threadpool in this module
-/// is to allow for sufficient parallelism while holding a lock on the main threadpool. That means
-/// we are not worried about an outer lock tying up a thread in the main pool.
-///
-/// On the other hand, it _is_ a bad idea to steal work on a rayon thread pool with some locks
-/// held. In particular, if another task on the thread pool _itself_ attempts to aquire the same
-/// lock, this can cause a deadlock. We saw this in the tests for this crate. The relevant lock
-/// are those around individual indexes stored in the database-level index cache.
-fn run_in_thread_pool_and_block<'a>(pool: &rayon::ThreadPool, f: impl FnMut() + Send + 'a) {
-    // NB: We don't need the heap allocations here. But we are only calling this function if
-    // we are about to do a bunch of work, so clarify is probably going to be better than (even
-    // more) unsafe code.
+impl PositionedIndexBase for ColumnIndex {
+    fn get_subset_positioned<'a>(&'a self, key: &Value) -> Option<(IndexPosition, SubsetRef<'a>)> {
+        let mut hasher = FxHasher::default();
+        key.hash(&mut hasher);
+        let shard_id = self.shard_data.shard_id(hasher.finish());
+        let shard = &self.shards[shard_id];
+        let (slot, _, subset) = shard.table.get_full(key)?;
+        Some((
+            IndexPosition::new(shard_id, slot),
+            subset.as_ref(&shard.subsets),
+        ))
+    }
 
-    // Alright, here we go: pretend `f` has `'static` lifetime because we are passing it to
-    // `spawn`.
-    trait LifetimeWork<'a>: FnMut() + Send + 'a {}
+    fn for_each_positioned<'a>(
+        &'a self,
+        mut f: impl FnMut(IndexPosition, &'a Value, SubsetRef<'a>),
+    ) {
+        for (shard_id, shard) in self.shards.iter() {
+            for (slot, (key, subset)) in shard.table.iter().enumerate() {
+                f(
+                    IndexPosition::new(shard_id, slot),
+                    key,
+                    subset.as_ref(&shard.subsets),
+                );
+            }
+        }
+    }
 
-    impl<'a, F: FnMut() + Send + 'a> LifetimeWork<'a> for F {}
-    let as_lifetime: Box<dyn LifetimeWork<'a>> = Box::new(f);
-    let mut casted_away = unsafe {
-        // SAFETY: `casted_away` will be dropped at the end of this method. The notification used
-        // below will ensure it does not escape.
-        mem::transmute::<Box<dyn LifetimeWork<'a>>, Box<dyn LifetimeWork<'static>>>(as_lifetime)
+    fn for_each_shard_positioned<'a>(
+        &'a self,
+        shard: usize,
+        mut f: impl FnMut(IndexPosition, &'a Value, SubsetRef<'a>),
+    ) {
+        let shard_id = ShardId::from_usize(shard);
+        let shard = &self.shards[shard_id];
+        for (slot, (key, subset)) in shard.table.iter().enumerate() {
+            f(
+                IndexPosition::new(shard_id, slot),
+                key,
+                subset.as_ref(&shard.subsets),
+            );
+        }
+    }
+}
+
+/// Stable value sorting for a block projected in RowId order.
+///
+/// `scratch` must hold at least `data.len()` pairs. Stability preserves RowId
+/// order within each key, including the per-column blocks used by rebuilds.
+pub(crate) fn radix_sort_slice_by_value(
+    data: &mut [(Value, RowId)],
+    scratch: &mut [(Value, RowId)],
+) {
+    radix_sort::sort(data, scratch);
+}
+
+/// Merge two (Value, RowId)-sorted slices, *appending* the result to `out` and dropping pairs
+/// equal to the previous one emitted *by this call*.
+///
+/// Inputs `a` and `b` must each be sorted by (Value, RowId). Duplicates arise when one value
+/// appears in several of a row's columns; the dedup check is scoped to this call's output (via
+/// `start`) so back-to-back runs packed into the same buffer are not merged into each other.
+fn merge2_into(a: &[(Value, RowId)], b: &[(Value, RowId)], out: &mut Vec<(Value, RowId)>) {
+    let start = out.len();
+    let push = |out: &mut Vec<(Value, RowId)>, next: (Value, RowId)| {
+        if out.len() == start || *out.last().unwrap() != next {
+            out.push(next);
+        }
     };
-    let n = Arc::new(Notification::new());
-    let inner = n.clone();
-    pool.spawn(move || {
-        casted_away();
-        mem::drop(casted_away);
-        inner.notify();
-    });
-    n.wait()
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] {
+            push(out, a[i]);
+            i += 1;
+        } else {
+            push(out, b[j]);
+            j += 1;
+        }
+    }
+    for &next in &a[i..] {
+        push(out, next);
+    }
+    for &next in &b[j..] {
+        push(out, next);
+    }
+}
+
+/// Merge the `(Value, RowId)`-sorted column blocks of `src` (block `b` is
+/// `src[bounds[b]..bounds[b + 1]]`) into one sorted, de-duplicated vector.
+///
+/// Uses a balanced (tournament) two-way merge: adjacent runs are merged pairwise, then the
+/// results are merged pairwise, halving the run count each round. This is O(n log k) in the
+/// number of blocks `k`, versus the O(n*k) of merging a single growing accumulator against
+/// each block in turn -- the difference matters when a table has many covered columns.
+///
+/// Each round packs its merged runs contiguously into a second buffer of the same size and the
+/// two buffers ping-pong, so the whole tournament uses just one extra allocation (`src` is
+/// reused as the other buffer) rather than a fresh `Vec` per merge. Because merging two
+/// de-duplicated sorted runs leaves any shared pair adjacent, dedup composes across rounds.
+fn merge_sorted_blocks_dedup(
+    mut src: Pooled<Vec<(Value, RowId)>>,
+    bounds: &[usize],
+) -> Pooled<Vec<(Value, RowId)>> {
+    let n = src.len();
+    debug_assert!(bounds.len() >= 2);
+
+    // `src` holds the current rounds's runs, delimited by `cur`; `dst` receives the merged runs.
+    let mut dst: Pooled<Vec<(Value, RowId)>> = with_pool_set(|ps| ps.get());
+    dst.reserve(n);
+    let mut cur: SmallVec<[usize; 8]> = bounds.iter().copied().collect();
+
+    // Each round more than halves the run count (`cur.len() - 1`); stop at a single run.
+    while cur.len() > 2 {
+        dst.clear();
+        let mut next: SmallVec<[usize; 8]> = SmallVec::new();
+        next.push(0);
+        let runs = cur.len() - 1;
+        let mut r = 0;
+        while r < runs {
+            if r + 1 < runs {
+                merge2_into(
+                    &src[cur[r]..cur[r + 1]],
+                    &src[cur[r + 1]..cur[r + 2]],
+                    &mut dst,
+                );
+                r += 2;
+            } else {
+                // Odd trailing run: already sorted and de-duplicated, so copy it forward.
+                dst.extend_from_slice(&src[cur[r]..cur[r + 1]]);
+                r += 1;
+            }
+            next.push(dst.len());
+        }
+        mem::swap(&mut src, &mut dst);
+        cur = next;
+    }
+
+    // One run remains, packed at the front of `src`.
+    src.truncate(cur[1]);
+    src
 }
 
 impl ColumnIndex {
@@ -353,6 +845,23 @@ impl ColumnIndex {
             });
             ColumnIndex { shard_data, shards }
         })
+    }
+
+    /// Build each key's subset from `pairs`, which must be sorted by (Value, RowId) and
+    /// free of duplicate (Value, RowId) entries. Each contiguous run of equal values
+    /// becomes one subset, pre-sized from the run length.
+    fn build_subsets_from_sorted(&mut self, pairs: &[(Value, RowId)]) {
+        let mut i = 0;
+        while i < pairs.len() {
+            let key = pairs[i].0;
+            let start = i;
+            while i < pairs.len() && pairs[i].0 == key {
+                i += 1;
+            }
+            let shard = self.shard_data.get_shard_mut(key, &mut self.shards);
+            let buffered = buffered_subset_from_sorted_pairs(&pairs[start..i], &mut shard.subsets);
+            shard.table.insert(key, buffered);
+        }
     }
 }
 
@@ -405,7 +914,8 @@ impl IndexBase for TupleIndex {
         let hash = hash_key(key);
         let shard = &self.shards[self.shard_data.shard_id(hash)];
         let entry = shard.table.hash.find(hash, |entry| {
-            entry.hash == hash && shard.table.keys.get_row(entry.key) == key
+            // SAFETY: entry.key was stored by add_row, which returns a valid RowId.
+            entry.hash == hash && unsafe { shard.table.keys.get_row_unchecked(entry.key) } == key
         })?;
         Some(entry.vals.as_ref(&shard.subsets))
     }
@@ -416,7 +926,11 @@ impl IndexBase for TupleIndex {
         let shard = &mut self.shards[self.shard_data.shard_id(hash)];
         let table_entry = shard.table.hash.entry(
             hash,
-            |entry| entry.hash == hash && shard.table.keys.get_row(entry.key) == key,
+            // SAFETY: entry.key was stored by add_row, which returns a valid RowId.
+            |entry| {
+                entry.hash == hash
+                    && unsafe { shard.table.keys.get_row_unchecked(entry.key) } == key
+            },
             |ent| ent.hash,
         );
         match table_entry {
@@ -443,13 +957,12 @@ impl IndexBase for TupleIndex {
             self.add_row(key, src_id);
         }
     }
-    fn for_each(&self, mut f: impl FnMut(&Self::Key, SubsetRef)) {
-        for (_, shard) in self.shards.iter() {
-            for entry in shard.table.hash.iter() {
-                let key = shard.table.keys.get_row(entry.key);
-                f(key, entry.vals.as_ref(&shard.subsets));
-            }
-        }
+    fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    fn shard_len(&self, shard: usize) -> usize {
+        self.shards[ShardId::from_usize(shard)].table.hash.len()
     }
 
     fn len(&self) -> usize {
@@ -474,7 +987,7 @@ impl IndexBase for TupleIndex {
         let split_buf = |buf: TaggedRowBuffer| {
             let mut split = IdVec::<ShardId, TaggedRowBuffer>::default();
             split.resize_with(shard_data.n_shards(), || TaggedRowBuffer::new(cols.len()));
-            for (row_id, key) in buf.non_stale() {
+            for (row_id, key) in buf.iter() {
                 shard_data
                     .get_shard_mut(key, &mut split)
                     .add_row(row_id, key);
@@ -487,8 +1000,8 @@ impl IndexBase for TupleIndex {
                 queues[shard_id].lock().unwrap().push((first, buf));
             }
         };
-        run_in_thread_pool_and_block(&THREAD_POOL, || {
-            rayon::scope(|scope| {
+        run_in_index_thread_pool(|| {
+            egglog_concurrency::scope(|scope| {
                 let mut cur = Offset::new(0);
                 loop {
                     let mut buf = TaggedRowBuffer::new(cols.len());
@@ -503,18 +1016,21 @@ impl IndexBase for TupleIndex {
                     }
                 }
             });
-            self.shards.par_iter_mut().for_each(|(shard_id, shard)| {
+            parallel::for_each_id_vec_mut(&mut self.shards, |shard_id, shard| {
                 use hashbrown::hash_table::Entry;
                 // Sort the vector by start row id to ensure we populate subsets in sorted order.
                 let mut vec = queues[shard_id].lock().unwrap();
                 vec.sort_by_key(|(start, _)| *start);
                 for (_, buf) in vec.drain(..) {
-                    for (row_id, key) in buf.non_stale() {
+                    for (row_id, key) in buf.iter() {
                         let hash = hash_key(key);
                         let table_entry = shard.table.hash.entry(
                             hash,
+                            // SAFETY: entry.key was stored by add_row, which returns a valid RowId.
                             |entry| {
-                                entry.hash == hash && shard.table.keys.get_row(entry.key) == key
+                                entry.hash == hash
+                                    && unsafe { shard.table.keys.get_row_unchecked(entry.key) }
+                                        == key
                             },
                             |ent| ent.hash,
                         );
@@ -544,6 +1060,60 @@ impl IndexBase for TupleIndex {
     }
 }
 
+impl PositionedIndexBase for TupleIndex {
+    fn get_subset_positioned<'a>(
+        &'a self,
+        key: &[Value],
+    ) -> Option<(IndexPosition, SubsetRef<'a>)> {
+        let hash = hash_key(key);
+        let shard_id = self.shard_data.shard_id(hash);
+        let shard = &self.shards[shard_id];
+        let entry = shard.table.hash.find(hash, |entry| {
+            // SAFETY: entry.key was stored by add_row, which returns a valid RowId.
+            entry.hash == hash && unsafe { shard.table.keys.get_row_unchecked(entry.key) } == key
+        })?;
+        Some((
+            IndexPosition::new(shard_id, entry.key.index()),
+            entry.vals.as_ref(&shard.subsets),
+        ))
+    }
+
+    fn for_each_positioned<'a>(
+        &'a self,
+        mut f: impl FnMut(IndexPosition, &'a [Value], SubsetRef<'a>),
+    ) {
+        for (shard_id, shard) in self.shards.iter() {
+            for entry in shard.table.hash.iter() {
+                // SAFETY: entry.key was stored by add_row, so it is always in-bounds.
+                let key = unsafe { shard.table.keys.get_row_unchecked(entry.key) };
+                f(
+                    IndexPosition::new(shard_id, entry.key.index()),
+                    key,
+                    entry.vals.as_ref(&shard.subsets),
+                );
+            }
+        }
+    }
+
+    fn for_each_shard_positioned<'a>(
+        &'a self,
+        shard: usize,
+        mut f: impl FnMut(IndexPosition, &'a [Value], SubsetRef<'a>),
+    ) {
+        let shard_id = ShardId::from_usize(shard);
+        let shard = &self.shards[shard_id];
+        for entry in shard.table.hash.iter() {
+            // SAFETY: entry.key was stored by add_row, so it is always in-bounds.
+            let key = unsafe { shard.table.keys.get_row_unchecked(entry.key) };
+            f(
+                IndexPosition::new(shard_id, entry.key.index()),
+                key,
+                entry.vals.as_ref(&shard.subsets),
+            );
+        }
+    }
+}
+
 fn hash_key(key: &[Value]) -> u64 {
     let mut hasher = FxHasher::default();
     key.hash(&mut hasher);
@@ -559,6 +1129,8 @@ fn hash_key(key: &[Value]) -> u64 {
 #[derive(Default)]
 pub struct IndexCatalog<K: Clone + std::hash::Hash + Eq, I: Clone> {
     data: ReadOptimizedLock<Vec<(K, I)>>,
+    #[cfg(test)]
+    get_or_insert_calls: AtomicUsize,
 }
 
 impl<K, I: Clone> IndexCatalog<K, I>
@@ -568,6 +1140,8 @@ where
     pub fn new() -> Self {
         IndexCatalog {
             data: ReadOptimizedLock::new(Vec::new()),
+            #[cfg(test)]
+            get_or_insert_calls: AtomicUsize::new(0),
         }
     }
 
@@ -575,6 +1149,8 @@ where
         let vec = self.data.read().iter().map(f).collect();
         IndexCatalog {
             data: ReadOptimizedLock::new(vec),
+            #[cfg(test)]
+            get_or_insert_calls: AtomicUsize::new(0),
         }
     }
 
@@ -585,6 +1161,8 @@ where
     }
 
     pub fn get_or_insert(&self, k: K, init: impl FnOnce() -> I) -> I {
+        #[cfg(test)]
+        self.get_or_insert_calls.fetch_add(1, Ordering::Relaxed);
         let data = self.data.read();
         let entry = data.iter().find(|(k1, _)| k1 == &k);
         if let Some(entry) = entry {
@@ -600,6 +1178,11 @@ where
                 index
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_or_insert_calls(&self) -> usize {
+        self.get_or_insert_calls.load(Ordering::Relaxed)
     }
 }
 
@@ -669,7 +1252,7 @@ impl SubsetBuffer {
     }
 
     fn push_vec(&mut self, vec: BufferedVec, row: RowId) -> BufferedVec {
-        assert!(
+        debug_assert!(
             vec.is_empty() || self.buf[vec.1.index() - 1] <= row,
             "vec={vec:?}, row={row:?}, last_elt={:?}",
             self.buf[vec.1.index() - 1]
@@ -697,6 +1280,48 @@ impl SubsetBuffer {
         };
         self.return_vec(vec);
         res
+    }
+
+    fn extend_vec(
+        &mut self,
+        vec: BufferedVec,
+        rows: impl ExactSizeIterator<Item = RowId>,
+    ) -> BufferedVec {
+        let old_len = vec.len();
+        let added = rows.len();
+        if added == 0 {
+            return vec;
+        }
+        let new_len = old_len + added;
+        let old_capacity = old_len.next_power_of_two();
+        if new_len <= old_capacity {
+            let mut end = vec.1;
+            for row in rows {
+                self.buf[end.index()] = row;
+                end = end.inc();
+            }
+            return BufferedVec(vec.0, end);
+        }
+
+        let start = if let Some(start) = self.free_list.get_size_class(new_len).pop() {
+            start
+        } else {
+            let start = BufferIndex::from_usize(self.buf.len());
+            self.buf.resize(
+                start.index() + new_len.next_power_of_two(),
+                RowId::new(u32::MAX),
+            );
+            start
+        };
+        self.buf
+            .copy_within(vec.0.index()..vec.1.index(), start.index());
+        let mut end = BufferIndex::from_usize(start.index() + old_len);
+        for row in rows {
+            self.buf[end.index()] = row;
+            end = end.inc();
+        }
+        self.return_vec(vec);
+        BufferedVec(start, end)
     }
 
     fn make_ref<'a>(&'a self, vec: &BufferedVec) -> SubsetRef<'a> {
@@ -771,6 +1396,50 @@ impl BufferedSubset {
         }
     }
 
+    /// Merge one nonempty `(Value, RowId)` run whose rows are strictly sorted
+    /// and newer than every row already in this subset.
+    ///
+    /// *Safety:* callers must ensure that `self` is either dense or comes from
+    /// `buf`, and that the ordering preconditions above hold.
+    unsafe fn merge_sorted_pairs(&mut self, pairs: &[(Value, RowId)], buf: &mut SubsetBuffer) {
+        debug_assert!(!pairs.is_empty());
+        debug_assert!(
+            pairs
+                .windows(2)
+                .all(|pair| { pair[0].0 == pair[1].0 && pair[0].1 < pair[1].1 })
+        );
+        let first = pairs[0].1;
+        let last = pairs[pairs.len() - 1].1;
+        let incoming_is_dense = last.rep() - first.rep() == u32::try_from(pairs.len() - 1).unwrap();
+
+        match self {
+            BufferedSubset::Dense(range) if range.start == range.end => {
+                *self = buffered_subset_from_sorted_pairs(pairs, buf);
+            }
+            BufferedSubset::Dense(range) => {
+                debug_assert!(range.end <= first);
+                if range.end == first && incoming_is_dense {
+                    range.end = last.inc();
+                } else {
+                    let old_start = range.start.rep();
+                    let old_len = range.end.index() - range.start.index();
+                    let rows = (0..old_len + pairs.len()).map(|i| {
+                        if i < old_len {
+                            RowId::new(old_start + u32::try_from(i).unwrap())
+                        } else {
+                            pairs[i - old_len].1
+                        }
+                    });
+                    *self = BufferedSubset::Sparse(buf.new_vec(rows));
+                }
+            }
+            BufferedSubset::Sparse(vec) => {
+                debug_assert!(buf.buf[vec.1.index() - 1] < first);
+                *vec = buf.extend_vec(mem::take(vec), pairs.iter().map(|&(_, row)| row));
+            }
+        }
+    }
+
     fn empty() -> Self {
         BufferedSubset::Dense(OffsetRange::new(RowId::new(0), RowId::new(0)))
     }
@@ -787,36 +1456,59 @@ impl BufferedSubset {
     }
 }
 
+fn buffered_subset_from_sorted_pairs(
+    pairs: &[(Value, RowId)],
+    buf: &mut SubsetBuffer,
+) -> BufferedSubset {
+    debug_assert!(!pairs.is_empty());
+    debug_assert!(
+        pairs
+            .windows(2)
+            .all(|pair| { pair[0].0 == pair[1].0 && pair[0].1 < pair[1].1 })
+    );
+    let first = pairs[0].1;
+    let last = pairs[pairs.len() - 1].1;
+    if last.rep() - first.rep() == u32::try_from(pairs.len() - 1).unwrap() {
+        BufferedSubset::Dense(OffsetRange::new(first, last.inc()))
+    } else {
+        BufferedSubset::Sparse(buf.new_vec(pairs.iter().map(|&(_, row)| row)))
+    }
+}
+
 fn num_shards() -> usize {
-    let n_threads = rayon::current_num_threads();
+    let n_threads = parallel::current_num_threads();
     if n_threads == 1 { 1 } else { n_threads * 2 }
 }
 
 /// A thread pool specifically for parallel hash index construction.
 ///
-/// We use a separate thread pool here because callers can construct an index under a lock,
-/// and we do not want to take a long-running lock in the global thread pool without another
-/// way to get parallelism.
-///
-/// Earlier solutions using rayon::yield_now() were unreliable.
-static THREAD_POOL: Lazy<rayon::ThreadPool> = Lazy::new(|| {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(rayon::current_num_threads())
-        .build()
-        .unwrap()
-});
+/// Callers can construct indexes while holding database-level index locks. The
+/// separate pool preserves parallelism without tying up the caller's installed
+/// pool behind those locks.
+static INDEX_THREAD_POOL: Lazy<ThreadPool> =
+    Lazy::new(|| ThreadPool::new(parallel::current_num_threads().max(1)));
+
+fn run_in_index_thread_pool<R>(f: impl FnOnce() -> R) -> R {
+    INDEX_THREAD_POOL.install(f)
+}
 
 /// A simple free list used to reuse slots in a [`SubsetBuffer`].
 ///
 /// This free list works as a map from power-of-two size classes to a vector of offsets that point
 /// to the beginning of an unused vector.
-#[derive(Default, Clone)]
+///
+/// Size classes are indexed by their log2 value (i.e., size_class = 2^idx), so a 32-entry
+/// array covers all power-of-two sizes from 1 (idx=0) up to 2^31. This replaces the
+/// previous HashMap with an O(1) array index + trailing_zeros().
+#[derive(Clone, Default)]
 pub(super) struct FreeList {
-    data: HashMap<usize, Vec<BufferIndex>>,
+    data: [Vec<BufferIndex>; 32],
 }
+
 impl FreeList {
     fn get_size_class(&mut self, size: usize) -> &mut Vec<BufferIndex> {
         let size_class = size.next_power_of_two();
-        self.data.entry(size_class).or_default()
+        let idx = size_class.trailing_zeros() as usize;
+        &mut self.data[idx]
     }
 }
