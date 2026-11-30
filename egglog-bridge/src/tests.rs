@@ -1519,7 +1519,7 @@ fn lookup_failure_panics() {
     });
 
     let to_entry = |val: u32| QueryEntry::Const {
-        val: Value::new(val),
+        val: Value::new(val as u64),
         ty: ColumnTy::Id,
     };
 

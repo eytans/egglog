@@ -159,8 +159,8 @@ fn multi_column_column_index_rebuild_orders_each_value_by_row() {
 /// Brute-force oracle: for the covered `cols`, map each value to the list of row ids (in scan,
 /// i.e. ascending-RowId, order) that contain it in some covered column. A value appearing in
 /// several of a row's columns contributes that row once.
-fn oracle(rows: &[Vec<Value>], cols: &[usize]) -> BTreeMap<u32, Vec<usize>> {
-    let mut map: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+fn oracle(rows: &[Vec<Value>], cols: &[usize]) -> BTreeMap<u64, Vec<usize>> {
+    let mut map: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (row_id, row) in rows.iter().enumerate() {
         let mut seen_in_row = Vec::new();
         for &c in cols {
@@ -175,8 +175,8 @@ fn oracle(rows: &[Vec<Value>], cols: &[usize]) -> BTreeMap<u32, Vec<usize>> {
 }
 
 /// Collect a built [`ColumnIndex`] into `value -> row ids` for comparison against [`oracle`].
-fn collect(index: &ColumnIndex) -> BTreeMap<u32, Vec<usize>> {
-    let mut got: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+fn collect(index: &ColumnIndex) -> BTreeMap<u64, Vec<usize>> {
+    let mut got: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     index.for_each_positioned(|_, val, subset| {
         let mut ids = Vec::new();
         subset.offsets(|row_id| ids.push(row_id.index()));
@@ -185,7 +185,7 @@ fn collect(index: &ColumnIndex) -> BTreeMap<u32, Vec<usize>> {
     got
 }
 
-fn assert_matches_oracle(index: &ColumnIndex, expected: &BTreeMap<u32, Vec<usize>>, ctx: &str) {
+fn assert_matches_oracle(index: &ColumnIndex, expected: &BTreeMap<u64, Vec<usize>>, ctx: &str) {
     let got = collect(index);
     for (val, ids) in &got {
         // Each value's row ids must be strictly ascending: sorted (the ordering this PR fixes)
@@ -264,7 +264,7 @@ fn parallel_column_index_handles_sparse_source_partitions() {
         subset.add_row_sorted(RowId::from_usize(row));
     }
 
-    let mut expected = BTreeMap::<u32, Vec<usize>>::new();
+    let mut expected = BTreeMap::<u64, Vec<usize>>::new();
     for &row_id in &selected {
         let row = &rows[row_id];
         let mut seen = Vec::new();

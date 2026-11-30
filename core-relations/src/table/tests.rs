@@ -293,7 +293,7 @@ fn hashed_row_buffer_round_trips_max_compact_hash_in_trailing_lane() {
     buffer.add_row(CompactHash(u32::MAX), &row);
     buffer.add_row(CompactHash(17), &[v(13), v(19)]);
 
-    assert_eq!(buffer.values[row.len()].rep(), u32::MAX);
+    assert_eq!(buffer.values[row.len()].rep(), u32::MAX as u64);
     let buffered = buffer.rows_hashed().collect::<Vec<_>>();
     assert_eq!(buffered[0], (CompactHash(u32::MAX), row.as_slice()));
     assert_eq!(buffered[1], (CompactHash(17), [v(13), v(19)].as_slice()));

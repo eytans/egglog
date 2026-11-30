@@ -24,8 +24,8 @@ impl<const KEYS: usize, const COLS: usize> Operation<KEYS, COLS> {
 }
 
 fn random_value(rng: &mut impl Rng) -> Value {
-    // We exclude u32::MAX as it's the special "stale" value.
-    Value::new(rng.random_range(0..u32::MAX))
+    // We exclude u64::MAX as it's the special "stale" value.
+    Value::new(rng.random_range(0..(u32::MAX as u64)))
 }
 
 fn random_row<const C: usize>(rng: &mut impl Rng) -> [Value; C] {
@@ -220,11 +220,11 @@ fn parallel_insert_merge_only_existing_updates<const N: usize>(bench: Bencher) {
         (0..WORKLOAD_SIZE)
             .map(|i| {
                 [
-                    Value::new(i as u32),
-                    Value::new(i.wrapping_mul(0x9e3779b1) as u32),
-                    Value::new(i.wrapping_mul(0x85ebca6b) as u32),
-                    Value::new(i.wrapping_mul(0xc2b2ae35) as u32),
-                    Value::new(i.wrapping_mul(0x27d4eb2f) as u32),
+                    Value::new(i as u64),
+                    Value::new(i.wrapping_mul(0x9e3779b1) as u64),
+                    Value::new(i.wrapping_mul(0x85ebca6b) as u64),
+                    Value::new(i.wrapping_mul(0xc2b2ae35) as u64),
+                    Value::new(i.wrapping_mul(0x27d4eb2f) as u64),
                 ]
             })
             .collect::<Vec<_>>(),
@@ -235,8 +235,8 @@ fn parallel_insert_merge_only_existing_updates<const N: usize>(bench: Bencher) {
             .enumerate()
             .map(|(i, row)| {
                 let mut update = *row;
-                update[3] = Value::new(i.wrapping_mul(0x165667b1).wrapping_add(1) as u32);
-                update[4] = Value::new(i.wrapping_mul(0xd3a2646c).wrapping_add(1) as u32);
+                update[3] = Value::new(i.wrapping_mul(0x165667b1).wrapping_add(1) as u64);
+                update[4] = Value::new(i.wrapping_mul(0xd3a2646c).wrapping_add(1) as u64);
                 update
             })
             .collect::<Vec<_>>(),
@@ -317,11 +317,11 @@ fn bench_delete_only<const N: usize>(bench: Bencher, table_size: usize, removals
         (0..table_size)
             .map(|i| {
                 [
-                    Value::new(i as u32),
-                    Value::new(i.wrapping_mul(0x9e3779b1) as u32),
-                    Value::new(i.wrapping_mul(0x85ebca6b) as u32),
-                    Value::new(i.wrapping_mul(0xc2b2ae35) as u32),
-                    Value::new(i.wrapping_mul(0x27d4eb2f) as u32),
+                    Value::new(i as u64),
+                    Value::new(i.wrapping_mul(0x9e3779b1) as u64),
+                    Value::new(i.wrapping_mul(0x85ebca6b) as u64),
+                    Value::new(i.wrapping_mul(0xc2b2ae35) as u64),
+                    Value::new(i.wrapping_mul(0x27d4eb2f) as u64),
                 ]
             })
             .collect::<Vec<_>>(),

@@ -100,21 +100,21 @@ impl<K: NumericId, V> Clear for DenseIdMap<K, V> {
     }
 }
 
-define_id!(pub Value, u32, "A generic identifier representing an egglog value");
+define_id!(pub Value, u64, "A generic identifier representing an egglog value");
 
 impl Value {
     pub(crate) fn stale() -> Self {
-        Value::new(u32::MAX)
+        Value::new(u64::MAX)
     }
     /// Values have a special "Stale" value that is used to indicate that the
     /// value isn't intended to be read.
     pub(crate) fn set_stale(&mut self) {
-        self.rep = u32::MAX;
+        self.rep = u64::MAX;
     }
 
     /// Whether or not the given value is stale. See [`Value::set_stale`].
     pub(crate) fn is_stale(&self) -> bool {
-        self.rep == u32::MAX
+        self.rep == u64::MAX
     }
 }
 

@@ -81,12 +81,12 @@ impl CompactHash {
 
     #[inline]
     fn from_value(value: Value) -> Self {
-        Self(value.rep())
+        Self(value.rep() as u32)
     }
 
     #[inline]
     fn as_value(self) -> Value {
-        Value::new(self.0)
+        Value::new(self.0 as u64)
     }
 
     #[inline]
@@ -1327,7 +1327,7 @@ fn get_entry(
 fn shard_hash(shard_data: ShardData, row: &[Value], n_keys: usize) -> ShardHash {
     let mut hasher = FxHasher::default();
     for val in &row[0..n_keys] {
-        hasher.write_usize(val.index());
+        hasher.write_u64(val.rep());
     }
     ShardHash::from_full(shard_data, FullHash(hasher.finish()))
 }

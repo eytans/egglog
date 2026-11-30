@@ -148,6 +148,44 @@ fn roundtrip_unit() {
 }
 
 #[test]
+fn roundtrip_63bit_boundaries_and_non_stale() {
+    use crate::common::Value;
+    let mut bases = BaseValues::default();
+    bases.register_type::<i64>();
+    bases.register_type::<u64>();
+    bases.register_type::<i32>();
+    bases.register_type::<i16>();
+    bases.register_type::<i8>();
+
+    let i64_edges = [
+        i64::MIN,
+        -(1i64 << 62) - 1,
+        -(1i64 << 62),
+        -1i64,
+        0i64,
+        1i64,
+        0x8000_0000i64,
+        0xFFFF_FFFFi64,
+        (1i64 << 62) - 1,
+        1i64 << 62,
+        i64::MAX,
+    ];
+    for val in i64_edges {
+        let boxed = bases.get(val);
+        assert_ne!(boxed, Value::stale(), "i64 {val} collided with stale");
+        assert_eq!(bases.unwrap::<i64>(boxed), val);
+    }
+    for val in [0u64, 1, (1u64 << 63) - 1, 1u64 << 63, u64::MAX] {
+        let boxed = bases.get(val);
+        assert_ne!(boxed, Value::stale(), "u64 {val} collided with stale");
+        assert_eq!(bases.unwrap::<u64>(boxed), val);
+    }
+    assert_ne!(bases.get(-1i8), Value::stale());
+    assert_ne!(bases.get(-1i16), Value::stale());
+    assert_ne!(bases.get(-1i32), Value::stale());
+}
+
+#[test]
 fn roundtrip_medium_integers_unboxable() {
     let mut bases = BaseValues::default();
     let mut rng = rand::rngs::StdRng::seed_from_u64(42);

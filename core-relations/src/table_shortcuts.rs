@@ -122,7 +122,7 @@ impl MutationBuffer for TimestampBuffer {
     fn stage_insert(&mut self, row: &[Value]) {
         assert_eq!(row.len(), self.columns);
         let mut stamped = row.to_vec();
-        stamped.push(Value::new(self.timestamp.load(Ordering::Relaxed)));
+        stamped.push(Value::new(self.timestamp.load(Ordering::Relaxed) as u64));
         self.inner.stage_insert(&stamped);
     }
 

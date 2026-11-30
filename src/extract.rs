@@ -15,7 +15,6 @@
 use crate::termdag::{TermDag, TermId};
 use crate::util::{HashMap, HashSet};
 use crate::*;
-use numeric_id::NumericId;
 use std::collections::VecDeque;
 
 /// A value that can be used to rank extraction candidates.
@@ -330,21 +329,19 @@ impl ChildIndex {
     /// call to `reads` must yield the same triples in the same order. Panics
     /// past 2^32 triples.
     fn new<I: Iterator<Item = (Value, u32, u32)>>(reads: impl Fn() -> I) -> Self {
-        // `locals` holds each read's value, then its local id. A value's offset
-        // counts its reads, then holds its run's end; the fill pass moves it back
-        // to the run's start.
+        // `locals` holds each read's local id. A value's offset counts its reads,
+        // then holds its run's end; the fill pass moves it back to the run's start.
         let mut ids: HashMap<Value, u32> = HashMap::default();
         let mut offsets: Vec<u32> = Vec::new();
         let mut locals: Vec<u32> = Vec::new();
-        reads().for_each(|(value, _, _)| locals.push(value.rep()));
-        for read in &mut locals {
-            let local = *ids.entry(Value::new(*read)).or_insert_with(|| {
+        reads().for_each(|(value, _, _)| {
+            let local = *ids.entry(value).or_insert_with(|| {
                 offsets.push(0);
                 (offsets.len() - 1) as u32
             });
             offsets[local as usize] += 1;
-            *read = local;
-        }
+            locals.push(local);
+        });
         assert!(
             u32::try_from(locals.len()).is_ok(),
             "extraction index exceeds 2^32 child reads"
@@ -1323,7 +1320,7 @@ mod tests {
             ((state >> 33) % bound) as u32
         };
         let reads: Vec<(Value, u32, u32)> = (0..2000)
-            .map(|_| (Value::new_const(next(300)), next(5), next(400)))
+            .map(|_| (Value::new_const(next(300) as u64), next(5), next(400)))
             .collect();
         let index = ChildIndex::new(|| reads.iter().copied());
         let mut expected: HashMap<Value, Vec<(u32, u32)>> = HashMap::default();

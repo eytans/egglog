@@ -329,7 +329,7 @@ impl PredictedVals {
         hasher.write_u32(table.rep());
         hasher.write_usize(key.len());
         for value in key {
-            hasher.write_u32(value.rep());
+            hasher.write_u64(value.rep());
         }
         hasher.finish()
     }
@@ -794,6 +794,14 @@ impl ExecutionState<'_> {
             // If we have no variables, we want to run the rules once.
             bindings.matches = 1;
         }
+        if bindings.matches == 1 {
+            let mut vars: SmallVec<[Value; 64]> =
+                smallvec::smallvec![Value::stale(); bindings.var_offsets.next_id().index()];
+            for (var, &start) in bindings.var_offsets.iter() {
+                vars[var.index()] = bindings.data[start];
+            }
+            return self.run_instrs_scalar(instrs, &mut vars);
+        }
 
         // Vectorized execution for larger batch sizes
         let mut mask = with_pool_set(|ps| Mask::new(0..bindings.matches, ps));
@@ -804,6 +812,243 @@ impl ExecutionState<'_> {
             self.run_instr(&mut mask, instr, bindings);
         }
         mask.count_ones()
+    }
+
+    /// Execute `instrs` for a single binding map directly in scalar mode without
+    /// touching `Bindings` or allocating a `FixedBitSet` mask.
+    pub(crate) fn run_instrs_single_map(
+        &mut self,
+        instrs: &[Instr],
+        bindings: &DenseIdMap<Variable, Value>,
+    ) -> usize {
+        let mut vars: SmallVec<[Value; 64]> =
+            smallvec::smallvec![Value::stale(); bindings.next_id().index()];
+        for (var, &val) in bindings.iter() {
+            vars[var.index()] = val;
+        }
+        self.run_instrs_scalar(instrs, &mut vars)
+    }
+
+    /// Zero-allocation scalar action VM for single-row matches (`matches == 1`).
+    fn run_instrs_scalar(&mut self, instrs: &[Instr], vars: &mut SmallVec<[Value; 64]>) -> usize {
+        #[inline(always)]
+        fn eval_entry(vars: &[Value], entry: QueryEntry) -> Value {
+            match entry {
+                QueryEntry::Var(v) => vars[v.index()],
+                QueryEntry::Const(c) => c,
+            }
+        }
+        #[inline(always)]
+        fn set_var(vars: &mut SmallVec<[Value; 64]>, dst: Variable, val: Value) {
+            let idx = dst.index();
+            if idx >= vars.len() {
+                vars.resize(idx + 1, Value::stale());
+            }
+            vars[idx] = val;
+        }
+
+        let mut arg_buf: SmallVec<[Value; 8]> = SmallVec::new();
+        for inst in instrs {
+            match inst {
+                Instr::External { func, args, dst } => {
+                    arg_buf.clear();
+                    for &a in args {
+                        arg_buf.push(eval_entry(vars, a));
+                    }
+                    let Some(res) = self.db.external_funcs[*func].invoke(self, &arg_buf) else {
+                        return 0;
+                    };
+                    set_var(vars, *dst, res);
+                }
+                Instr::ExternalWithFallback {
+                    f1,
+                    args1,
+                    f2,
+                    args2,
+                    dst,
+                } => {
+                    arg_buf.clear();
+                    for &a in args1 {
+                        arg_buf.push(eval_entry(vars, a));
+                    }
+                    let res = match self.db.external_funcs[*f1].invoke(self, &arg_buf) {
+                        Some(v) => v,
+                        None => {
+                            arg_buf.clear();
+                            for &a in args2 {
+                                arg_buf.push(eval_entry(vars, a));
+                            }
+                            match self.db.external_funcs[*f2].invoke(self, &arg_buf) {
+                                Some(v) => v,
+                                None => return 0,
+                            }
+                        }
+                    };
+                    set_var(vars, *dst, res);
+                }
+                Instr::Lookup {
+                    table,
+                    args,
+                    dst_col,
+                    dst_var,
+                } => {
+                    arg_buf.clear();
+                    for &a in args {
+                        arg_buf.push(eval_entry(vars, a));
+                    }
+                    let Some(val) = self.db.table_info[*table]
+                        .table
+                        .get_row_column(&arg_buf, *dst_col)
+                    else {
+                        return 0;
+                    };
+                    set_var(vars, *dst_var, val);
+                }
+                Instr::LookupWithDefault {
+                    table,
+                    args,
+                    dst_col,
+                    dst_var,
+                    default,
+                } => {
+                    arg_buf.clear();
+                    for &a in args {
+                        arg_buf.push(eval_entry(vars, a));
+                    }
+                    let val = self.db.table_info[*table]
+                        .table
+                        .get_row_column(&arg_buf, *dst_col)
+                        .unwrap_or_else(|| eval_entry(vars, *default));
+                    set_var(vars, *dst_var, val);
+                }
+                Instr::LookupWithFallback {
+                    table,
+                    table_key,
+                    func,
+                    func_args,
+                    dst_col,
+                    dst_var,
+                } => {
+                    arg_buf.clear();
+                    for &a in table_key {
+                        arg_buf.push(eval_entry(vars, a));
+                    }
+                    let val = match self.db.table_info[*table]
+                        .table
+                        .get_row_column(&arg_buf, *dst_col)
+                    {
+                        Some(v) => v,
+                        None => {
+                            arg_buf.clear();
+                            for &a in func_args {
+                                arg_buf.push(eval_entry(vars, a));
+                            }
+                            match self.db.external_funcs[*func].invoke(self, &arg_buf) {
+                                Some(v) => v,
+                                None => return 0,
+                            }
+                        }
+                    };
+                    set_var(vars, *dst_var, val);
+                }
+                Instr::LookupOrInsertDefault {
+                    table: table_id,
+                    args,
+                    default,
+                    dst_col,
+                    dst_var,
+                } => {
+                    arg_buf.clear();
+                    for &a in args {
+                        arg_buf.push(eval_entry(vars, a));
+                    }
+                    if let Some(val) = self.db.table_info[*table_id]
+                        .table
+                        .get_row_column(&arg_buf, *dst_col)
+                    {
+                        set_var(vars, *dst_var, val);
+                        continue;
+                    }
+                    self.buffers.lazy_init(*table_id, || {
+                        self.db.table_info[*table_id].table.new_buffer()
+                    });
+                    let buffers = &mut self.buffers;
+                    let ctrs = self.db.counters;
+                    let counter_reservations = &mut self.counter_reservations;
+                    let row_arity = arg_buf.len() + default.len();
+                    let (row, inserted) = self.predicted.get_or_insert_with(
+                        *table_id,
+                        &arg_buf,
+                        row_arity,
+                        |values, row_start| {
+                            for val in default {
+                                let val = match *val {
+                                    WriteVal::QueryEntry(qe) => eval_entry(vars, qe),
+                                    WriteVal::IncCounter(ctr) => {
+                                        Value::from_usize(counter_reservations.next(ctrs, ctr))
+                                    }
+                                    WriteVal::CurrentVal(ix) => values[row_start + ix],
+                                };
+                                values.push(val);
+                            }
+                        },
+                    );
+                    if inserted {
+                        buffers.stage_insert(*table_id, row);
+                        self.changed = true;
+                    }
+                    let out_val = row[dst_col.index()];
+                    set_var(vars, *dst_var, out_val);
+                }
+                Instr::Insert { table, vals } => {
+                    arg_buf.clear();
+                    for &a in vals {
+                        arg_buf.push(eval_entry(vars, a));
+                    }
+                    self.stage_insert(*table, &arg_buf);
+                }
+                Instr::InsertIfEq { table, l, r, vals } => {
+                    if eval_entry(vars, *l) == eval_entry(vars, *r) {
+                        arg_buf.clear();
+                        for &a in vals {
+                            arg_buf.push(eval_entry(vars, a));
+                        }
+                        self.stage_insert(*table, &arg_buf);
+                    }
+                }
+                Instr::Remove { table, args } => {
+                    arg_buf.clear();
+                    for &a in args {
+                        arg_buf.push(eval_entry(vars, a));
+                    }
+                    self.stage_remove(*table, &arg_buf);
+                }
+                Instr::AssertEq(l, r) => {
+                    if eval_entry(vars, *l) != eval_entry(vars, *r) {
+                        return 0;
+                    }
+                }
+                Instr::AssertNe(l, r) => {
+                    if eval_entry(vars, *l) == eval_entry(vars, *r) {
+                        return 0;
+                    }
+                }
+                Instr::AssertAnyNe { ops, divider } => {
+                    let any_ne = ops[0..*divider]
+                        .iter()
+                        .zip(&ops[*divider..])
+                        .any(|(&l, &r)| eval_entry(vars, l) != eval_entry(vars, r));
+                    if !any_ne {
+                        return 0;
+                    }
+                }
+                Instr::ReadCounter { counter, dst } => {
+                    let ctr_val = Value::from_usize(self.read_counter(*counter));
+                    set_var(vars, *dst, ctr_val);
+                }
+            }
+        }
+        1
     }
     fn run_instr(&mut self, mask: &mut Mask, inst: &Instr, bindings: &mut Bindings) {
         fn assert_impl(
@@ -892,6 +1137,7 @@ impl ExecutionState<'_> {
                         );
                         if inserted {
                             buffers.stage_insert(*table_id, row);
+                            self.changed = true;
                         }
                         row[dst_col.index()]
                     });

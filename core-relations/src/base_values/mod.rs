@@ -155,22 +155,18 @@ impl<P: BaseValue> DynamicInternTable for BaseInternTable<P> {
     }
 }
 
-const VAL_OFFSET: u32 = 1 << (std::mem::size_of::<Value>() as u32 * 8 - 1);
+const VAL_OFFSET: u64 = 1u64 << (std::mem::size_of::<Value>() as u32 * 8 - 1);
 
 impl<P: BaseValue> BaseInternTable<P> {
     pub fn intern(&self, p: P) -> Value {
         if P::MAY_UNBOX {
             p.try_box().unwrap_or_else(|| {
                 // If the base value type is too large to fit in a Value, we intern it and return
-                // the corresponding Value with its top bit set. We use add to ensure we overflow
-                // if the number of interned values is too large.
-                Value::new(
-                    self.table
-                        .intern(&p)
-                        .rep()
-                        .checked_add(VAL_OFFSET)
-                        .expect("interned value overflowed"),
-                )
+                // the corresponding Value with its top bit set. Guard against reaching `u64::MAX`
+                // (`Value::stale()`).
+                let idx = self.table.intern(&p).rep();
+                assert!(idx < VAL_OFFSET - 1, "interned value overflowed");
+                Value::new(idx + VAL_OFFSET)
             })
         } else {
             self.table.intern(&p)

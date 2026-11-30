@@ -31,17 +31,22 @@ pub(super) fn sort(data: &mut [Pair], scratch: &mut [Pair]) {
     }
 }
 
-fn digit_bits(len: usize, varying: u32) -> u32 {
+fn digit_bits(len: usize, varying: u64) -> u32 {
     if len < WIDE_RADIX_MIN_ROWS {
         return 8;
     }
-    let byte_passes = u32::from(varying & 0x0000_00ff != 0)
-        + u32::from(varying & 0x0000_ff00 != 0)
-        + u32::from(varying & 0x00ff_0000 != 0)
-        + u32::from(varying & 0xff00_0000 != 0);
-    let wide_passes = u32::from(varying & 0x0000_07ff != 0)
-        + u32::from(varying & 0x003f_f800 != 0)
-        + u32::from(varying & 0xffc0_0000 != 0);
+    let mut byte_passes = 0u32;
+    let mut shift = 0u32;
+    while shift < 64 {
+        byte_passes += u32::from(((varying >> shift) & 0xff) != 0);
+        shift += 8;
+    }
+    let mut wide_passes = 0u32;
+    let mut shift = 0u32;
+    while shift < 64 {
+        wide_passes += u32::from(((varying >> shift) & 0x7ff) != 0);
+        shift += 11;
+    }
     // Use the wider histogram only when it eliminates a full pass. Digits
     // constant across the input are already skipped by either implementation.
     if wide_passes < byte_passes { 11 } else { 8 }
@@ -49,7 +54,7 @@ fn digit_bits(len: usize, varying: u32) -> u32 {
 
 #[derive(Clone, Copy)]
 struct SortMetadata {
-    varying: u32,
+    varying: u64,
     sorted: bool,
 }
 
@@ -79,13 +84,12 @@ fn radix_digits<const BUCKETS: usize>(
     let len = data.len();
     let mut src = data;
     let mut dst = &mut scratch[..len];
-    let mask = (BUCKETS - 1) as u32;
+    let mask = (BUCKETS - 1) as u64;
     let mut passes = 0;
     let mut shift = 0;
-    while shift < 32 {
+    while shift < 64 {
         if (metadata.varying >> shift) & mask != 0 {
-            // Byte digits use a 1KiB histogram; 11-bit digits use 8KiB
-            // and need at most three radix passes.
+            // Byte digits use a 1KiB histogram; 11-bit digits use 8KiB.
             let mut count = [0u32; BUCKETS];
             for pair in src.iter() {
                 count[((pair.0.rep() >> shift) & mask) as usize] += 1;
@@ -129,7 +133,7 @@ mod tests {
                     6 => 42,
                     _ => 255 - (row % 256) as u32,
                 };
-                (Value::new(value), RowId::from_usize(row))
+                (Value::new(value as u64), RowId::from_usize(row))
             })
             .collect()
     }
@@ -166,7 +170,7 @@ mod tests {
                         };
                         // Descending RowIds distinguish stable value sorting from
                         // tuple comparison sorting, including equal high digits.
-                        (Value::new(value), RowId::from_usize(len - row))
+                        (Value::new(value as u64), RowId::from_usize(len - row))
                     })
                     .collect();
                 let mut expected = actual.clone();
@@ -192,8 +196,8 @@ mod tests {
 
     #[test]
     fn adaptive_radix_requires_fewer_effective_wide_passes() {
-        assert_eq!(digit_bits(8191, u32::MAX), 8);
-        assert_eq!(digit_bits(8192, u32::MAX), 11); // 4 -> 3
+        assert_eq!(digit_bits(8191, u32::MAX as u64), 8);
+        assert_eq!(digit_bits(8192, u32::MAX as u64), 11); // 4 -> 3
         assert_eq!(digit_bits(8193, 0x003f_ffff), 11); // 3 -> 2
         assert_eq!(digit_bits(8192, 0x0000_ffff), 8); // 2 == 2
         assert_eq!(digit_bits(8192, 0x00ff_ffff), 8); // 3 == 3
@@ -216,7 +220,7 @@ mod tests {
                 let mut actual: Vec<_> = (0..len)
                     .map(|row| {
                         let mixed = (row as u32).wrapping_mul(0x9e3779b9).rotate_left(11);
-                        (Value::new(mixed & varying), RowId::from_usize(len - row))
+                        (Value::new((mixed & varying) as u64), RowId::from_usize(len - row))
                     })
                     .collect();
                 let mut expected = actual.clone();
@@ -225,6 +229,25 @@ mod tests {
                 sort(&mut actual, &mut scratch);
                 assert_eq!(actual, expected, "len={len}, varying={varying:#x}");
             }
+        }
+    }
+
+    #[test]
+    fn adaptive_radix_handles_full_64bit_values() {
+        for len in [65, 8192] {
+            let mut actual: Vec<_> = (0..len)
+                .map(|row| {
+                    let v = (row as u64)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        .rotate_left(17);
+                    (Value::new(v), RowId::from_usize(len - row))
+                })
+                .collect();
+            let mut expected = actual.clone();
+            expected.sort_by_key(|pair| pair.0);
+            let mut scratch = actual.clone();
+            sort(&mut actual, &mut scratch);
+            assert_eq!(actual, expected, "64-bit sort failed for len={len}");
         }
     }
 }

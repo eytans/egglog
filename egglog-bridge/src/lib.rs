@@ -114,7 +114,7 @@ define_id!(pub FunctionId, u32, "An id representing an egglog function");
 define_id!(pub(crate) Timestamp, u32, "An abstract timestamp used to track execution of egglog rules");
 impl Timestamp {
     fn to_value(self) -> Value {
-        Value::new(self.rep())
+        Value::new(self.rep() as u64)
     }
 }
 

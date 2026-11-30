@@ -34,7 +34,7 @@ pub fn gen_blocks(
     for _ in 0..n_cols {
         for r in 0..n_rows {
             pairs.push((
-                Value::new(rng.random_range(0..distinct)),
+                Value::new(rng.random_range(0..distinct) as u64),
                 RowId::from_usize(r),
             ));
         }
@@ -110,7 +110,7 @@ impl IndexInput {
             for i in 0..n_rows {
                 row[0] = Value::from_usize(i);
                 for cell in row.iter_mut().skip(1).take(n_val_cols) {
-                    *cell = Value::new(rng.random_range(0..distinct));
+                    *cell = Value::new(rng.random_range(0..distinct) as u64);
                 }
                 buf.stage_insert(&row);
             }

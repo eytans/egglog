@@ -764,12 +764,9 @@ impl Database {
                     cached,
                     extra_constraints,
                     &mut action_buf,
-                    &exec_state,
+                    &mut flush_state,
                 ) {
                     let _ = handled;
-                    if cached.actions.used_vars.is_empty() && action_buf.state.len > 0 && !exec_state.should_stop() {
-                        action_buf.flush(&mut flush_state);
-                    }
                     continue;
                 }
 
@@ -948,7 +945,7 @@ impl Database {
         cached: &'a CachedPlan,
         extra_constraints: &[(AtomId, Constraint)],
         action_buf: &mut DirectActionBuffer<'a>,
-        exec_state: &ExecutionState<'a>,
+        flush_state: &mut ExecutionState<'a>,
     ) -> Option<()> {
         let Plan::SinglePlan(sp) = &cached.plan else {
             return None;
@@ -1102,7 +1099,17 @@ impl Database {
             {
                 return None;
             }
-            action_buf.push_bindings(sp.actions, &bindings, || exec_state.clone());
+            // Flush any buffered matches from earlier variants in this group first to preserve
+            // execution order and early-stop semantics, then execute this single-row match
+            // directly through the scalar action VM.
+            if action_buf.state.len > 0 {
+                action_buf.flush(flush_state);
+                if flush_state.should_stop() {
+                    return Some(());
+                }
+            }
+            let succeeded = flush_state.run_instrs_single_map(&cached.actions.instrs, &bindings);
+            action_buf.matches += succeeded;
             return Some(());
         }
 

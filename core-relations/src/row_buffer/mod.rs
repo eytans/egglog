@@ -495,7 +495,7 @@ impl<V: ValueVec> TaggedRowBuffer<V> {
         }
         let res = RowId::from_usize(self.inner.total_rows);
         self.inner.data.extend_from_values(row);
-        self.inner.data.push(Cell::new(Value::new(row_id.rep())));
+        self.inner.data.push(Cell::new(Value::new(row_id.rep() as u64)));
         self.inner.total_rows += 1;
         res
     }
@@ -521,7 +521,7 @@ impl<V: ValueVec> TaggedRowBuffer<V> {
         }
         let res = RowId::from_usize(self.inner.total_rows);
         self.inner.data.extend_from_values(row);
-        self.inner.data.push(Cell::new(Value::new(row_id.rep())));
+        self.inner.data.push(Cell::new(Value::new(row_id.rep() as u64)));
         self.inner.total_rows += 1;
         let vals = self.inner.data.as_values_mut();
         let end = vals.len() - 1;
@@ -543,7 +543,7 @@ impl<V: ValueVec> TaggedRowBuffer<V> {
         let row = self.inner.get_row_mut(row);
         let row_id = row[base_arity];
         let row = &mut row[..base_arity];
-        (RowId::new(row_id.rep()), row)
+        (RowId::new(row_id.rep() as u32), row)
     }
 
     /// Iterate over the contents of the buffer.
@@ -571,13 +571,13 @@ impl<V: ValueVec> TaggedRowBuffer<V> {
     fn unwrap_row<'a>(&self, row: &'a [Value]) -> (RowId, &'a [Value]) {
         let row_id = row[self.base_arity()];
         let row = &row[..self.base_arity()];
-        (RowId::new(row_id.rep()), row)
+        (RowId::new(row_id.rep() as u32), row)
     }
 
     fn unwrap_row_mut(base_arity: usize, row: &mut [Value]) -> (RowId, &mut [Value]) {
         let row_id = row[base_arity];
         let row = &mut row[..base_arity];
-        (RowId::new(row_id.rep()), row)
+        (RowId::new(row_id.rep() as u32), row)
     }
 }
 
