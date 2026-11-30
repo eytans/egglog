@@ -62,6 +62,7 @@ fn resolved_var_to_call(var: &ResolvedVar) -> ResolvedCall {
         subtype: FunctionSubtype::Custom,
         input: vec![],
         output: var.sort.clone(),
+        has_default: false,
     })
 }
 
@@ -98,6 +99,7 @@ impl GlobalRemover<'_> {
                         subtype: FunctionSubtype::Custom,
                         input: vec![],
                         output: ty.clone(),
+                        has_default: false,
                     });
                     let func_decl = ResolvedFunctionDecl {
                         name: name.name,
@@ -108,6 +110,7 @@ impl GlobalRemover<'_> {
                         },
                         resolved_schema: resolved_call.clone(),
                         merge: None,
+                        default: None,
                         cost: None,
                         unextractable: true,
                         let_binding: true,

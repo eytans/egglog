@@ -42,6 +42,7 @@ fn resolved_var_to_call(var: &ResolvedVar) -> ResolvedCall {
         subtype: FunctionSubtype::Constructor,
         input: vec![],
         output: var.sort.clone(),
+        has_default: false,
     })
 }
 
@@ -80,6 +81,7 @@ fn remove_globals_cmd(cmd: ResolvedNCommand) -> Vec<ResolvedNCommand> {
                     subtype: FunctionSubtype::Constructor,
                     input: vec![],
                     output: ty.clone(),
+                    has_default: false,
                 });
                 let func_decl = ResolvedFunctionDecl {
                     name: name.name,
@@ -90,6 +92,7 @@ fn remove_globals_cmd(cmd: ResolvedNCommand) -> Vec<ResolvedNCommand> {
                     },
                     resolved_schema: resolved_call.clone(),
                     merge: None,
+                    default: None,
                     cost: None,
                     unextractable: true,
                     let_binding: true,

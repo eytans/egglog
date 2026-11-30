@@ -558,7 +558,24 @@ impl EGraph {
                 .collect(),
             default: match decl.subtype {
                 FunctionSubtype::Constructor => DefaultVal::FreshId,
-                FunctionSubtype::Custom => DefaultVal::Fail,
+                FunctionSubtype::Custom => match &decl.default {
+                    None => DefaultVal::Fail,
+                    Some(Literal::Int(n)) => {
+                        DefaultVal::ConstReadOnly(self.backend.base_values().get::<i64>(*n))
+                    }
+                    Some(Literal::Bool(b)) => {
+                        DefaultVal::ConstReadOnly(self.backend.base_values().get::<bool>(*b))
+                    }
+                    Some(Literal::Float(f)) => {
+                        DefaultVal::ConstReadOnly(self.backend.base_values().get::<F>(F::new(*f)))
+                    }
+                    Some(Literal::String(s)) => {
+                        DefaultVal::ConstReadOnly(self.backend.base_values().get::<S>(S::new(s.clone())))
+                    }
+                    Some(Literal::Unit) => {
+                        DefaultVal::ConstReadOnly(self.backend.base_values().get::<()>(()))
+                    }
+                },
                 FunctionSubtype::Relation => DefaultVal::Const(self.backend.base_values().get(())),
             },
             merge: match decl.subtype {
@@ -754,6 +771,27 @@ impl EGraph {
         match sched {
             ResolvedSchedule::Run(span, config) => self.run_rules(span, config),
             ResolvedSchedule::Repeat(_span, limit, sched) => {
+                // Fast zero-report serial loop when running a single ruleset without `:until`
+                if matches!(self.backend.report_level(), ReportLevel::TimeOnly) {
+                    let single_ruleset = match sched.as_ref() {
+                        ResolvedSchedule::Run(_, cfg) if cfg.until.is_none() => {
+                            Some(cfg.ruleset.as_str())
+                        }
+                        ResolvedSchedule::Sequence(_, seq) if seq.len() == 1 => match &seq[0] {
+                            ResolvedSchedule::Run(_, cfg) if cfg.until.is_none() => {
+                                Some(cfg.ruleset.as_str())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(ruleset) = single_ruleset {
+                        let steps = self.run_ruleset_fast(ruleset, *limit, false)?;
+                        let mut report = RunReport::default();
+                        report.updated = steps > 0;
+                        return Ok(report);
+                    }
+                }
                 let mut report = RunReport::default();
                 for _i in 0..*limit {
                     let rec = self.run_schedule(sched)?;
@@ -885,6 +923,48 @@ impl EGraph {
             .map_err(|e| Error::BackendError(e.to_string()))?;
 
         Ok(RunReport::singleton(ruleset, iteration_report))
+    }
+
+    /// Run a ruleset for up to `limit` iterations using a zero-report serial
+    /// loop (`depth_first = false`) or depth-first rule short-circuiting
+    /// (`depth_first = true`). Returns the number of iterations that updated
+    /// the database before reaching a fixed point or `limit`.
+    pub fn run_ruleset_fast(
+        &mut self,
+        ruleset: &str,
+        limit: usize,
+        depth_first: bool,
+    ) -> Result<usize, Error> {
+        fn collect_rule_ids(
+            ruleset: &str,
+            rulesets: &IndexMap<String, Ruleset>,
+            ids: &mut Vec<egglog_bridge::RuleId>,
+        ) {
+            match &rulesets[ruleset] {
+                Ruleset::Rules(rules) => {
+                    for (_, id) in rules.values() {
+                        ids.push(*id);
+                    }
+                }
+                Ruleset::Combined(sub_rulesets) => {
+                    for sub_ruleset in sub_rulesets {
+                        collect_rule_ids(sub_ruleset, rulesets, ids);
+                    }
+                }
+            }
+        }
+
+        let mut rule_ids = Vec::new();
+        collect_rule_ids(ruleset, &self.rulesets, &mut rule_ids);
+
+        self.backend
+            .run_rules_fast(&rule_ids, limit, depth_first)
+            .map_err(|e| Error::BackendError(e.to_string()))
+    }
+
+    /// Convenience helper for depth-first rewriting of `ruleset` up to `limit` steps.
+    pub fn run_ruleset_df(&mut self, ruleset: &str, limit: usize) -> Result<usize, Error> {
+        self.run_ruleset_fast(ruleset, limit, true)
     }
 
     fn add_rule(&mut self, rule: ast::ResolvedRule) -> Result<String, Error> {
@@ -1651,6 +1731,48 @@ impl EGraph {
     pub fn lookup_function(&self, name: &str, key: &[Value]) -> Option<Value> {
         let func = self.functions.get(name).unwrap().backend_id;
         self.backend.lookup_id(func, key)
+    }
+
+    /// Bulk-insert `(key, val)` pairs into an `(i64) -> i64` function table with
+    /// a single `flush_updates()` call, avoiding S-expression parsing overhead.
+    pub fn bulk_set_i64(&mut self, name: &str, pairs: &[(i64, i64)]) -> Result<(), Error> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let func_id = self
+            .functions
+            .get(name)
+            .ok_or_else(|| TypeError::UnboundFunction(name.to_owned(), span!()))?
+            .backend_id;
+        let mut action = egglog_bridge::TableAction::new(&self.backend, func_id);
+        let entries: Vec<(Value, Value)> = pairs
+            .iter()
+            .map(|&(k, v)| (self.base_to_value::<i64>(k), self.base_to_value::<i64>(v)))
+            .collect();
+        self.backend.with_execution_state(|state| {
+            for (k, v) in entries {
+                action.insert(state, [k, v].into_iter());
+            }
+        });
+        self.backend.flush_updates();
+        Ok(())
+    }
+
+    /// Set a single entry in a 0-ary or N-ary `i64` function table and flush.
+    pub fn set_i64(&mut self, name: &str, keys: &[i64], val: i64) -> Result<(), Error> {
+        let func_id = self
+            .functions
+            .get(name)
+            .ok_or_else(|| TypeError::UnboundFunction(name.to_owned(), span!()))?
+            .backend_id;
+        let mut action = egglog_bridge::TableAction::new(&self.backend, func_id);
+        let mut row: Vec<Value> = keys.iter().map(|&k| self.base_to_value::<i64>(k)).collect();
+        row.push(self.base_to_value::<i64>(val));
+        self.backend.with_execution_state(|state| {
+            action.insert(state, row.into_iter());
+        });
+        self.backend.flush_updates();
+        Ok(())
     }
 
     /// Get a function by name.

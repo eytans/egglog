@@ -109,6 +109,11 @@ impl<'outer> RuleSetBuilder<'outer> {
         self.db.estimate_size(table, c)
     }
 
+    /// Return the number of compiled plans currently in this builder.
+    pub fn num_plans(&self) -> usize {
+        self.rule_set.plans.len()
+    }
+
     /// Add a rule to this rule set.
     pub fn new_rule<'a>(&'a mut self) -> QueryBuilder<'outer, 'a> {
         let instrs = with_pool_set(PoolSet::get);

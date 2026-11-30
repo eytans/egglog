@@ -271,6 +271,70 @@ impl Database {
             merge_time,
         }
     }
+
+    /// Zero-report serial execution of a [`RuleSet`]. Avoids Rayon thread-pool
+    /// synchronization, `DashMap`, per-rule `Instant::now()`, and `RuleReport`
+    /// allocations when running small-delta or tight iterative rule loops.
+    pub fn run_rule_set_fast(&mut self, rule_set: &RuleSet) -> bool {
+        if rule_set.plans.is_empty() {
+            return false;
+        }
+        let match_counter = MatchCounter::new(rule_set.actions.n_ids());
+        let join_state = JoinState::new(self);
+        let mut action_buf = InPlaceActionBuffer {
+            rule_set,
+            match_counter: &match_counter,
+            batches: Default::default(),
+        };
+        for (plan, _desc, _symbol_map, _action) in rule_set.plans.values() {
+            let mut binding_info = BindingInfo::default();
+            for (id, info) in plan.atoms.iter() {
+                let table = join_state.db.get_table(info.table);
+                binding_info.insert_subset(id, table.all());
+            }
+            join_state.run_header_and_plan(plan, &mut binding_info, &mut action_buf);
+        }
+        action_buf.flush(&mut ExecutionState::new(
+            self.read_only_view(),
+            Default::default(),
+        ));
+        self.merge_all()
+    }
+
+    /// Depth-first single-step execution of a [`RuleSet`]. Evaluates plans
+    /// serially and commits immediately as soon as a plan produces matches,
+    /// returning `(changed, Some(matched_plan_index))` (or `(false, None)`).
+    pub fn run_rule_set_df(&mut self, rule_set: &RuleSet) -> (bool, Option<usize>) {
+        if rule_set.plans.is_empty() {
+            return (false, None);
+        }
+        let match_counter = MatchCounter::new(rule_set.actions.n_ids());
+        let join_state = JoinState::new(self);
+        let mut action_buf = InPlaceActionBuffer {
+            rule_set,
+            match_counter: &match_counter,
+            batches: Default::default(),
+        };
+        let mut matched_idx = None;
+        for (idx, (plan, _desc, _symbol_map, action)) in rule_set.plans.values().enumerate() {
+            let mut binding_info = BindingInfo::default();
+            for (id, info) in plan.atoms.iter() {
+                let table = join_state.db.get_table(info.table);
+                binding_info.insert_subset(id, table.all());
+            }
+            join_state.run_header_and_plan(plan, &mut binding_info, &mut action_buf);
+            if match_counter.read_matches(*action) > 0 {
+                matched_idx = Some(idx);
+                break;
+            }
+        }
+        action_buf.flush(&mut ExecutionState::new(
+            self.read_only_view(),
+            Default::default(),
+        ));
+        let changed = self.merge_all();
+        (changed, matched_idx)
+    }
 }
 
 struct ActionState {

@@ -118,6 +118,7 @@ where
                     schema: f.schema.clone(),
                     name: f.name.clone(),
                     merge: f.merge.clone(),
+                    default: f.default.clone(),
                 },
             },
             GenericNCommand::AddRuleset(span, name) => {
@@ -472,6 +473,7 @@ where
         name: String,
         schema: Schema,
         merge: Option<GenericExpr<Head, Leaf>>,
+        default: Option<Literal>,
     },
 
     /// Using the `ruleset` command, defines a new
@@ -729,6 +731,7 @@ where
                 name,
                 schema,
                 merge,
+                default,
             } => {
                 let name = sanitize_internal_name(name);
                 write!(f, "(function {name} {schema}")?;
@@ -736,6 +739,9 @@ where
                     write!(f, " :merge {merge}")?;
                 } else {
                     write!(f, " :no-merge")?;
+                }
+                if let Some(default) = default {
+                    write!(f, " :default {default}")?;
                 }
                 write!(f, ")")
             }
@@ -956,6 +962,7 @@ where
     /// Resolved schema after typechecking is stored here, otherwise "".
     pub resolved_schema: Head,
     pub merge: Option<GenericExpr<Head, Leaf>>,
+    pub default: Option<Literal>,
     pub cost: Option<DefaultCost>,
     pub unextractable: bool,
     /// Globals are desugared to functions, with this flag set to true.
@@ -1012,6 +1019,7 @@ impl FunctionDecl {
         name: String,
         schema: Schema,
         merge: Option<GenericExpr<String, String>>,
+        default: Option<Literal>,
     ) -> Self {
         Self {
             name,
@@ -1019,6 +1027,7 @@ impl FunctionDecl {
             schema,
             resolved_schema: String::new(),
             merge,
+            default,
             cost: None,
             unextractable: true,
             let_binding: false,
@@ -1040,6 +1049,7 @@ impl FunctionDecl {
             resolved_schema: String::new(),
             schema,
             merge: None,
+            default: None,
             cost,
             unextractable,
             let_binding: false,
@@ -1058,6 +1068,7 @@ impl FunctionDecl {
             },
             resolved_schema: String::new(),
             merge: None,
+            default: None,
             cost: None,
             unextractable: true,
             let_binding: false,
@@ -1081,6 +1092,7 @@ where
             schema: self.schema,
             resolved_schema: self.resolved_schema,
             merge: self.merge.map(|expr| expr.visit_exprs(f)),
+            default: self.default,
             cost: self.cost,
             unextractable: self.unextractable,
             let_binding: self.let_binding,
@@ -1315,11 +1327,13 @@ where
                 name,
                 schema,
                 merge,
+                default,
             } => GenericCommand::Function {
                 span,
                 name,
                 schema,
                 merge: merge.map(|expr| expr.make_unresolved()),
+                default,
             },
             GenericCommand::AddRuleset(span, name) => GenericCommand::AddRuleset(span, name),
             GenericCommand::UnstableCombinedRuleset(span, name, others) => {

@@ -80,6 +80,8 @@ pub struct EGraph {
     /// also serve as a debugging tool in the case that the number of panic messages grows without
     /// bound.
     panic_funcs: HashMap<String, ExternalFunctionId>,
+    const_funcs: HashMap<Value, ExternalFunctionId>,
+    last_uf_len: usize,
     proof_specs: IdVec<ReasonSpecId, Arc<ProofReason>>,
     cong_spec: ReasonSpecId,
     /// Side tables used to store proof information. We initialize these lazily
@@ -201,6 +203,8 @@ impl EGraph {
             funcs: Default::default(),
             panic_message: Default::default(),
             panic_funcs: Default::default(),
+            const_funcs: Default::default(),
+            last_uf_len: 0,
             proof_specs,
             cong_spec,
             reason_tables: Default::default(),
@@ -809,7 +813,83 @@ impl EGraph {
         Ok(iteration_report)
     }
 
+    /// Run a ruleset for up to `limit` iterations using zero-report serial
+    /// execution (and optional depth-first rule short-circuiting), returning
+    /// the number of iterations in which the database changed.
+    pub fn run_rules_fast(
+        &mut self,
+        rules: &[RuleId],
+        limit: usize,
+        depth_first: bool,
+    ) -> Result<usize> {
+        for rule in rules {
+            let info = &mut self.rules[*rule];
+            if info.cached_plan.is_none() {
+                info.cached_plan = Some(info.query.build_cached_plan(&mut self.db, &info.desc)?);
+            }
+        }
+
+        let mut plan_rule_indices: Vec<usize> = Vec::with_capacity(rules.len() * 2);
+        let mut steps_changed = 0usize;
+
+        for _ in 0..limit {
+            let ts = self.next_ts();
+            let mut rsb = self.db.new_rule_set();
+            plan_rule_indices.clear();
+
+            for (r_idx, rule) in rules.iter().enumerate() {
+                let info = &mut self.rules[*rule];
+                let cached_plan = info.cached_plan.as_ref().unwrap();
+                let before = rsb.num_plans();
+                info.query
+                    .add_rules_from_cached(&mut rsb, info.last_run_at, cached_plan)?;
+                let after = rsb.num_plans();
+                for _ in before..after {
+                    plan_rule_indices.push(r_idx);
+                }
+            }
+            let ruleset = rsb.build();
+
+            let (changed, max_checked_rule) = if depth_first {
+                let (c, matched_plan) = self.db.run_rule_set_df(&ruleset);
+                let max_r = matched_plan
+                    .and_then(|p| plan_rule_indices.get(p).copied())
+                    .unwrap_or(rules.len().saturating_sub(1));
+                (c, max_r)
+            } else {
+                let c = self.db.run_rule_set_fast(&ruleset);
+                (c, rules.len().saturating_sub(1))
+            };
+
+            if let Some(message) = self.panic_message.lock().unwrap().take() {
+                return Err(PanicError(message).into());
+            }
+
+            if !rules.is_empty() {
+                for rule in &rules[..=max_checked_rule] {
+                    self.rules[*rule].last_run_at = ts;
+                }
+            }
+
+            if !changed {
+                break;
+            }
+            steps_changed += 1;
+            self.rebuild()?;
+            if let Some(message) = self.panic_message.lock().unwrap().take() {
+                return Err(PanicError(message).into());
+            }
+        }
+
+        Ok(steps_changed)
+    }
+
     fn rebuild(&mut self) -> Result<()> {
+        let uf_len = self.db.get_table(self.uf_table).len();
+        if uf_len == self.last_uf_len {
+            self.inc_ts();
+            return Ok(());
+        }
         fn do_parallel() -> bool {
             #[cfg(test)]
             {
@@ -868,10 +948,13 @@ impl EGraph {
                     break;
                 }
             }
+            self.last_uf_len = self.db.get_table(self.uf_table).len();
             return Ok(());
         }
         if do_parallel() {
-            return self.rebuild_parallel();
+            let res = self.rebuild_parallel();
+            self.last_uf_len = self.db.get_table(self.uf_table).len();
+            return res;
         }
         let start = Instant::now();
 
@@ -932,6 +1015,7 @@ impl EGraph {
             }
         }
         log::info!("rebuild took {:?}", start.elapsed());
+        self.last_uf_len = self.db.get_table(self.uf_table).len();
         Ok(())
     }
 
@@ -1016,6 +1100,7 @@ impl EGraph {
             }
         }
         log::info!("rebuild took {:?}", start.elapsed());
+        self.last_uf_len = self.db.get_table(self.uf_table).len();
         Ok(())
     }
 
@@ -1136,6 +1221,10 @@ impl EGraph {
     pub fn set_report_level(&mut self, level: ReportLevel) {
         self.report_level = level;
     }
+
+    pub fn report_level(&self) -> ReportLevel {
+        self.report_level
+    }
 }
 
 #[derive(Clone)]
@@ -1180,6 +1269,8 @@ pub enum DefaultVal {
     Fail,
     /// Insert a constant of some kind.
     Const(Value),
+    /// Return a constant on lookup miss without inserting a row into the table.
+    ConstReadOnly(Value),
 }
 
 /// How to resolve FD conflicts for a table.
@@ -1473,7 +1564,9 @@ impl TableAction {
             default: match &func_info.default_val {
                 DefaultVal::FreshId => Some(MergeVal::Counter(egraph.id_counter)),
                 DefaultVal::Fail => None,
-                DefaultVal::Const(val) => Some(MergeVal::Constant(*val)),
+                DefaultVal::Const(val) | DefaultVal::ConstReadOnly(val) => {
+                    Some(MergeVal::Constant(*val))
+                }
             },
             timestamp: egraph.timestamp_counter,
             scratch: Vec::new(),
@@ -1682,9 +1775,27 @@ impl<F> Clone for LazyPanic<F> {
 // TODO: once we have parallelism wired in, we'll want to replace this with a
 // more efficient solution (e.g. one based on crossbeam or arcswap).
 #[derive(Clone)]
+struct ReturnConst(Value);
+
+impl ExternalFunction for ReturnConst {
+    fn invoke(&self, _: &mut core_relations::ExecutionState, args: &[Value]) -> Option<Value> {
+        debug_assert!(args.is_empty());
+        Some(self.0)
+    }
+}
+
+#[derive(Clone)]
 struct Panic(String, SideChannel<String>);
 
 impl EGraph {
+    /// Create (or reuse) an `ExternalFunction` that returns a fixed constant `Value`.
+    pub(crate) fn new_const_func(&mut self, val: Value) -> ExternalFunctionId {
+        *self
+            .const_funcs
+            .entry(val)
+            .or_insert_with(|| self.db.add_external_function(Box::new(ReturnConst(val))))
+    }
+
     /// Create a new `ExternalFunction` that panics with the given message.
     pub fn new_panic(&mut self, message: String) -> ExternalFunctionId {
         *self

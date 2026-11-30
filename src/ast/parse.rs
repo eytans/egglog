@@ -285,25 +285,48 @@ impl Parser {
                 datatypes: map_fallible(tail, self, Self::rec_datatype)?,
             }],
             "function" => match tail {
-                [name, inputs, output, rest @ ..] => vec![Command::Function {
-                    name: name.expect_atom("function name")?,
-                    schema: self.parse_schema(inputs, output)?,
-                    merge: match self.parse_options(rest)?.as_slice() {
-                        [(":no-merge", [])] => None,
-                        [(":merge", [e])] => Some(self.parse_expr(e)?),
-                        [] => {
-                            return error!(
-                                span,
-                                "functions are required to specify merge behaviour"
-                            );
+                [name, inputs, output, rest @ ..] => {
+                    let mut saw_merge = false;
+                    let mut merge = None;
+                    let mut default = None;
+                    for (opt, vals) in self.parse_options(rest)? {
+                        match (opt, vals) {
+                            (":no-merge", []) if !saw_merge => {
+                                saw_merge = true;
+                                merge = None;
+                            }
+                            (":merge", [e]) if !saw_merge => {
+                                saw_merge = true;
+                                merge = Some(self.parse_expr(e)?);
+                            }
+                            (":default", [e]) if default.is_none() => {
+                                match self.parse_expr(e)? {
+                                    Expr::Lit(_, lit) => default = Some(lit),
+                                    _ => {
+                                        return error!(
+                                            span,
+                                            ":default option requires a literal value"
+                                        );
+                                    }
+                                }
+                            }
+                            _ => return error!(span, "could not parse function options"),
                         }
-                        _ => return error!(span, "could not parse function options"),
-                    },
-                    span,
-                }],
+                    }
+                    if !saw_merge {
+                        return error!(span, "functions are required to specify merge behaviour");
+                    }
+                    vec![Command::Function {
+                        name: name.expect_atom("function name")?,
+                        schema: self.parse_schema(inputs, output)?,
+                        merge,
+                        default,
+                        span,
+                    }]
+                }
                 _ => {
-                    let a = "(function <name> (<input sort>*) <output sort> :merge <expr>)";
-                    let b = "(function <name> (<input sort>*) <output sort> :no-merge)";
+                    let a = "(function <name> (<input sort>*) <output sort> :merge <expr> [:default <lit>])";
+                    let b = "(function <name> (<input sort>*) <output sort> :no-merge [:default <lit>])";
                     return error!(span, "usages:\n{a}\n{b}");
                 }
             },

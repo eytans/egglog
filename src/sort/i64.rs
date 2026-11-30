@@ -54,6 +54,7 @@ impl BaseSort for I64Sort {
 
         add_primitive!(eg, "min" = |a: i64, b: i64| -> i64 { a.min(b) });
         add_primitive!(eg, "max" = |a: i64, b: i64| -> i64 { a.max(b) });
+        add_primitive!(eg, "if-i64" = |c: bool, t: i64, f: i64| -> i64 { if c { t } else { f } });
 
         add_primitive!(eg, "to-string" = |a: i64| -> S { S::new(a.to_string()) });
 

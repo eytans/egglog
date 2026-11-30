@@ -15,8 +15,9 @@ pub(crate) fn desugar_command(
             name,
             schema,
             merge,
+            default,
         } => vec![NCommand::Function(FunctionDecl::function(
-            span, name, schema, merge,
+            span, name, schema, merge, default,
         ))],
         Command::Constructor {
             span,

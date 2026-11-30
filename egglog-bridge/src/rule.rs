@@ -704,6 +704,21 @@ impl RuleBuilder<'_> {
                     })
                 }
             }
+            DefaultVal::ConstReadOnly(c) => {
+                let const_func = self.egraph.new_const_func(c);
+                Box::new(move |inner, rb| {
+                    let dst_vars = inner.convert_all(&entries);
+                    let var = rb.lookup_with_fallback(
+                        table,
+                        &dst_vars,
+                        ColumnId::from_usize(schema_math.ret_val_col()),
+                        const_func,
+                        &[],
+                    )?;
+                    inner.mapping.insert(res.id, var.into());
+                    Ok(())
+                })
+            }
             DefaultVal::Fail => {
                 let panic_func = self.egraph.new_panic_lazy(panic_msg);
                 if self.egraph.tracing {
@@ -1072,6 +1087,18 @@ impl Query {
         let mut constraints: Vec<(core_relations::AtomId, Constraint)> =
             Vec::with_capacity(self.atoms.len());
         'outer: for focus_atom in 0..self.atoms.len() {
+            let (focus_table, _, focus_schema) = &self.atoms[focus_atom];
+            let focus_ts_col = ColumnId::from_usize(focus_schema.ts_col());
+            if rsb.estimate_size(
+                *focus_table,
+                Some(Constraint::GeConst {
+                    col: focus_ts_col,
+                    val: mid_ts.to_value(),
+                }),
+            ) == 0
+            {
+                continue 'outer;
+            }
             for (i, (_, _, schema_info)) in self.atoms.iter().enumerate() {
                 let ts_col = ColumnId::from_usize(schema_info.ts_col());
                 match i.cmp(&focus_atom) {

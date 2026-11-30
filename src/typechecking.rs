@@ -14,6 +14,7 @@ pub struct FuncType {
     pub subtype: FunctionSubtype,
     pub input: Vec<ArcSort>,
     pub output: ArcSort,
+    pub has_default: bool,
 }
 
 impl PartialEq for FuncType {
@@ -438,6 +439,7 @@ impl TypeInfo {
             subtype: func.subtype,
             input,
             output: output.clone(),
+            has_default: func.default.is_some(),
         })
     }
 
@@ -485,6 +487,7 @@ impl TypeInfo {
                 Some(merge) => Some(self.typecheck_expr(symbol_gen, merge, &bound_vars)?),
                 None => None,
             },
+            default: fdecl.default.clone(),
             cost: fdecl.cost,
             unextractable: fdecl.unextractable,
             let_binding: fdecl.let_binding,
@@ -589,9 +592,10 @@ impl TypeInfo {
             GenericExpr::Call(span, head, args) => {
                 match head {
                     ResolvedCall::Func(t) => {
-                        // Only allowed to lookup constructor or relation
+                        // Allowed to lookup constructors, relations, or custom functions with :default
                         if t.subtype != FunctionSubtype::Constructor
                             && t.subtype != FunctionSubtype::Relation
+                            && !t.has_default
                         {
                             Err(TypeError::LookupInRuleDisallowed(
                                 head.to_string(),

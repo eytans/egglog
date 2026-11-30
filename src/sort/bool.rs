@@ -17,6 +17,7 @@ impl BaseSort for BoolSort {
         add_primitive!(eg, "or" = |a: bool, b: bool| -> bool { a || b });
         add_primitive!(eg, "xor" = |a: bool, b: bool| -> bool { a ^ b });
         add_primitive!(eg, "=>" = |a: bool, b: bool| -> bool { !a || b });
+        add_primitive!(eg, "if-bool" = |c: bool, t: bool, f: bool| -> bool { if c { t } else { f } });
     }
 
     fn reconstruct_termdag(
