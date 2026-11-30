@@ -794,13 +794,21 @@ impl ExecutionState<'_> {
             // If we have no variables, we want to run the rules once.
             bindings.matches = 1;
         }
-        if bindings.matches == 1 {
-            let mut vars: SmallVec<[Value; 64]> =
-                smallvec::smallvec![Value::stale(); bindings.var_offsets.next_id().index()];
-            for (var, &start) in bindings.var_offsets.iter() {
-                vars[var.index()] = bindings.data[start];
+        const SCALAR_BATCH_THRESHOLD: usize = 32;
+        if bindings.matches <= SCALAR_BATCH_THRESHOLD {
+            let n_vars = bindings.var_offsets.next_id().index();
+            let mut vars: SmallVec<[Value; 64]> = smallvec::smallvec![Value::stale(); n_vars];
+            let mut total = 0;
+            for row in 0..bindings.matches {
+                if self.should_stop() {
+                    break;
+                }
+                for (var, &start) in bindings.var_offsets.iter() {
+                    vars[var.index()] = bindings.data[start + row];
+                }
+                total += self.run_instrs_scalar(instrs, &mut vars);
             }
-            return self.run_instrs_scalar(instrs, &mut vars);
+            return total;
         }
 
         // Vectorized execution for larger batch sizes
