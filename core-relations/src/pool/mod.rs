@@ -436,6 +436,7 @@ pool_set! {
         tuple_indexes: HashTable<TableEntry<BufferedSubset>> [ 1 << 20 ],
         staged_outputs: HashTable<SwTableEntry> [ 1 << 25 ],
         predicted_vals: PredictedVals [ 1 << 20 ],
+        scalar_vars: crate::action::ScalarVars [ 1 << 20 ],
         shard_hist: DenseIdMap<ShardId, usize> [ 1 << 20 ],
         instr_indexes: Vec<u32> [ 1 << 20 ],
         intersected_on: DenseIdMap<AtomId, i64> [ 1 << 20 ],

@@ -11,7 +11,7 @@ use std::{
     mem,
     sync::{
         Arc, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -20,6 +20,7 @@ use crossbeam_queue::SegQueue;
 use hashbrown::HashTable;
 use rustc_hash::FxHasher;
 use sharded_hash_table::ShardedHashTable;
+use smallvec::SmallVec;
 
 use crate::{
     Pooled, TableChange, TableId,
@@ -299,7 +300,25 @@ impl Clone for SortedWritesTable {
     }
 }
 
+type InlineRow = (ShardId, CompactHash, SmallVec<[Value; 8]>);
+
+#[derive(Clone)]
+enum PendingInsert {
+    Inline(CompactHash, SmallVec<[Value; 8]>),
+    Batch(HashedRowBuffer),
+}
+
+impl PendingInsert {
+    fn len(&self) -> usize {
+        match self {
+            PendingInsert::Inline(..) => 1,
+            PendingInsert::Batch(buf) => buf.len(),
+        }
+    }
+}
+
 struct Buffer {
+    inline_rows: SmallVec<[InlineRow; 4]>,
     pending_rows: DenseIdMap<ShardId, HashedRowBuffer>,
     pending_removals: DenseIdMap<ShardId, HashedRowBuffer>,
     /// Removals whose row ID was already found during rebuilding, grouped by
@@ -314,7 +333,21 @@ struct Buffer {
 
 impl MutationBuffer for Buffer {
     fn stage_insert(&mut self, row: &[Value]) {
+        assert_eq!(row.len(), self.n_cols as usize);
         let hash = shard_hash(self.shard_data, row, self.n_keys as _);
+        if self.pending_rows.n_ids() == 0 && row.len() <= 8 {
+            if self.inline_rows.len() < 4 {
+                self.inline_rows
+                    .push((hash.shard, hash.compact, SmallVec::from_slice(row)));
+                return;
+            }
+            let n_cols = self.n_cols as usize;
+            for (shard, compact, r) in self.inline_rows.drain(..) {
+                self.pending_rows
+                    .get_or_insert(shard, || HashedRowBuffer::new(n_cols))
+                    .add_row(compact, &r);
+            }
+        }
         self.pending_rows
             .get_or_insert(hash.shard, || HashedRowBuffer::new(self.n_cols as _))
             .add_row(hash.compact, row);
@@ -327,9 +360,10 @@ impl MutationBuffer for Buffer {
     }
     fn fresh_handle(&self) -> Box<dyn MutationBuffer> {
         Box::new(Buffer {
-            pending_rows: DenseIdMap::with_capacity(self.shard_data.n_shards()),
-            pending_removals: DenseIdMap::with_capacity(self.shard_data.n_shards()),
-            pending_known_removals: DenseIdMap::with_capacity(self.shard_data.n_shards()),
+            inline_rows: SmallVec::new(),
+            pending_rows: DenseIdMap::new(),
+            pending_removals: DenseIdMap::new(),
+            pending_known_removals: DenseIdMap::new(),
             state: self.state.clone(),
             n_cols: self.n_cols,
             n_keys: self.n_keys,
@@ -353,32 +387,51 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         if let Some(state) = self.state.upgrade() {
-            let mut rows = 0;
-            for shard_index in 0..self.pending_rows.n_ids() {
-                let shard = ShardId::from_usize(shard_index);
-                if let Some(buffer) = self.pending_rows.take(shard) {
-                    rows += buffer.len();
-                    state.pending_rows[shard].push(buffer);
+            if !self.inline_rows.is_empty() {
+                let n = self.inline_rows.len();
+                for (shard, compact, row) in self.inline_rows.drain(..) {
+                    state.pending_rows[shard].push(PendingInsert::Inline(compact, row));
+                    PendingState::mark_dirty(&state.dirty_insert_shards, shard);
+                }
+                state.total_rows.fetch_add(n, Ordering::Release);
+            }
+            if self.pending_rows.n_ids() > 0 {
+                let mut rows = 0;
+                for shard_index in 0..self.pending_rows.n_ids() {
+                    let shard = ShardId::from_usize(shard_index);
+                    if let Some(buffer) = self.pending_rows.take(shard) {
+                        rows += buffer.len();
+                        state.pending_rows[shard].push(PendingInsert::Batch(buffer));
+                        PendingState::mark_dirty(&state.dirty_insert_shards, shard);
+                    }
+                }
+                if rows > 0 {
+                    state.total_rows.fetch_add(rows, Ordering::Release);
                 }
             }
-            state.total_rows.fetch_add(rows, Ordering::Relaxed);
 
-            let mut removals = 0;
-            for shard_index in 0..self.pending_removals.n_ids() {
-                let shard = ShardId::from_usize(shard_index);
-                if let Some(buffer) = self.pending_removals.take(shard) {
-                    removals += buffer.len();
-                    state.pending_removals[shard].push(buffer);
+            if self.pending_removals.n_ids() > 0 || self.pending_known_removals.n_ids() > 0 {
+                let mut removals = 0;
+                for shard_index in 0..self.pending_removals.n_ids() {
+                    let shard = ShardId::from_usize(shard_index);
+                    if let Some(buffer) = self.pending_removals.take(shard) {
+                        removals += buffer.len();
+                        state.pending_removals[shard].push(buffer);
+                        PendingState::mark_dirty(&state.dirty_removal_shards, shard);
+                    }
+                }
+                for shard_index in 0..self.pending_known_removals.n_ids() {
+                    let shard = ShardId::from_usize(shard_index);
+                    if let Some(buffer) = self.pending_known_removals.take(shard) {
+                        removals += buffer.len();
+                        state.pending_known_removals[shard].push(buffer);
+                        PendingState::mark_dirty(&state.dirty_removal_shards, shard);
+                    }
+                }
+                if removals > 0 {
+                    state.total_removals.fetch_add(removals, Ordering::Release);
                 }
             }
-            for shard_index in 0..self.pending_known_removals.n_ids() {
-                let shard = ShardId::from_usize(shard_index);
-                if let Some(buffer) = self.pending_known_removals.take(shard) {
-                    removals += buffer.len();
-                    state.pending_known_removals[shard].push(buffer);
-                }
-            }
-            state.total_removals.fetch_add(removals, Ordering::Relaxed);
         }
     }
 }
@@ -675,11 +728,11 @@ impl Table for SortedWritesTable {
 
 impl SortedWritesTable {
     fn new_table_buffer(&self) -> Buffer {
-        let n_shards = self.hash.shard_data().n_shards();
         Buffer {
-            pending_rows: DenseIdMap::with_capacity(n_shards),
-            pending_removals: DenseIdMap::with_capacity(n_shards),
-            pending_known_removals: DenseIdMap::with_capacity(n_shards),
+            inline_rows: SmallVec::new(),
+            pending_rows: DenseIdMap::new(),
+            pending_removals: DenseIdMap::new(),
+            pending_known_removals: DenseIdMap::new(),
             state: Arc::downgrade(&self.pending_state),
             n_keys: u32::try_from(self.n_keys).expect("n_keys should fit in u32"),
             n_cols: u32::try_from(self.n_columns).expect("n_columns should fit in u32"),
@@ -729,6 +782,9 @@ impl SortedWritesTable {
     /// probes and erases all entries in its partition, then marks the removed
     /// rows stale as a separate write-only pass.
     fn parallel_delete(&mut self) -> bool {
+        for word in self.pending_state.dirty_removal_shards.iter() {
+            word.store(0, Ordering::Relaxed);
+        }
         let pending_removals = &self.pending_state.pending_removals;
         let pending_known_removals = &self.pending_state.pending_known_removals;
         let data = &self.data.data;
@@ -778,12 +834,18 @@ impl SortedWritesTable {
     }
     fn serial_delete(&mut self) -> bool {
         let mut changed = false;
-        self.hash
-            .mut_shards()
-            .iter_mut()
-            .enumerate()
-            .for_each(|(shard_id, shard)| {
-                let shard_id = ShardId::from_usize(shard_id);
+        let shards = self.hash.mut_shards();
+        for (word_idx, word_atomic) in self.pending_state.dirty_removal_shards.iter().enumerate() {
+            let mut bits = word_atomic.swap(0, Ordering::AcqRel);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = word_idx * 64 + bit;
+                if idx >= shards.len() {
+                    break;
+                }
+                let shard_id = ShardId::from_usize(idx);
+                let shard = &mut shards[idx];
                 let removal_buffers = drain_queue(&self.pending_state.pending_removals[shard_id]);
                 for buf in &removal_buffers {
                     debug_assert_eq!(buf.arity, self.n_keys);
@@ -812,12 +874,16 @@ impl SortedWritesTable {
                         }
                     }
                 }
-            });
+            }
+        }
         changed
     }
 
     fn do_delete(&mut self) {
-        let total = self.pending_state.total_removals.swap(0, Ordering::Relaxed);
+        let total = self.pending_state.total_removals.swap(0, Ordering::AcqRel);
+        if total == 0 {
+            return;
+        }
 
         if parallelize_table_op(total) {
             self.parallel_delete()
@@ -827,7 +893,10 @@ impl SortedWritesTable {
     }
 
     fn do_insert(&mut self, exec_state: &mut ExecutionState) -> bool {
-        let total = self.pending_state.total_rows.swap(0, Ordering::Relaxed);
+        let total = self.pending_state.total_rows.swap(0, Ordering::AcqRel);
+        if total == 0 {
+            return false;
+        }
         self.data.data.reserve(total);
         if parallelize_table_op(total) {
             self.parallel_insert(
@@ -843,54 +912,101 @@ impl SortedWritesTable {
         }
     }
 
+    #[inline]
+    fn serial_insert_one(
+        &mut self,
+        outer_shard: ShardId,
+        hash: CompactHash,
+        query: &[Value],
+        exec_state: &mut ExecutionState,
+        scratch: &mut Vec<Value>,
+    ) -> bool {
+        if query.first().is_some_and(Value::is_stale) {
+            return false;
+        }
+        let n_keys = self.n_keys;
+        let key = &query[0..n_keys];
+        use hashbrown::hash_table::Entry;
+        match self.hash.mut_shards()[outer_shard.index()].entry(
+            hash.probe().raw(),
+            |entry| {
+                entry.hash == hash
+                    && self
+                        .data
+                        .get_row(entry.row)
+                        .is_some_and(|row| &row[0..n_keys] == key)
+            },
+            TableEntry::raw_probe_hash,
+        ) {
+            Entry::Occupied(mut entry) => {
+                let old_row = entry.get().row;
+                let cur = self
+                    .data
+                    .get_row(old_row)
+                    .expect("table should not point to stale entry");
+                let changed = if (self.merge)(exec_state, cur, query, scratch) {
+                    debug_assert_eq!(&scratch[0..n_keys], key);
+                    let new = self.data.add_row(scratch);
+                    update_sort_offsets(self.sort_by, scratch, new, &mut self.offsets);
+                    self.data.set_stale(old_row);
+                    entry.get_mut().row = new;
+                    true
+                } else {
+                    false
+                };
+                scratch.clear();
+                changed
+            }
+            Entry::Vacant(entry) => {
+                let new = self.data.add_row(query);
+                update_sort_offsets(self.sort_by, query, new, &mut self.offsets);
+                entry.insert(TableEntry { hash, row: new });
+                true
+            }
+        }
+    }
+
     fn serial_insert(&mut self, exec_state: &mut ExecutionState) -> bool {
         let mut changed = false;
-        let n_keys = self.n_keys;
         let mut scratch = with_pool_set(|ps| ps.get::<Vec<Value>>());
-        for (outer_shard, queue) in self.pending_state.pending_rows.iter() {
-            let buffers = drain_queue(queue);
-            let incoming = buffers.iter().map(HashedRowBuffer::len).sum();
-            self.hash.mut_shards()[outer_shard.index()]
-                .reserve(incoming, TableEntry::raw_probe_hash);
-            for buf in &buffers {
-                for (hash, query) in buf.rows_hashed() {
-                    if query.first().is_some_and(Value::is_stale) {
-                        continue;
-                    }
-                    let key = &query[0..n_keys];
-                    use hashbrown::hash_table::Entry;
-                    match self.hash.mut_shards()[outer_shard.index()].entry(
-                        hash.probe().raw(),
-                        |entry| {
-                            entry.hash == hash
-                                && self
-                                    .data
-                                    .get_row(entry.row)
-                                    .is_some_and(|row| &row[0..n_keys] == key)
-                        },
-                        TableEntry::raw_probe_hash,
-                    ) {
-                        Entry::Occupied(mut entry) => {
-                            let old_row = entry.get().row;
-                            let cur = self
-                                .data
-                                .get_row(old_row)
-                                .expect("table should not point to stale entry");
-                            if (self.merge)(exec_state, cur, query, &mut scratch) {
-                                debug_assert_eq!(&scratch[0..n_keys], key);
-                                let new = self.data.add_row(&scratch);
-                                update_sort_offsets(self.sort_by, &scratch, new, &mut self.offsets);
-                                self.data.set_stale(old_row);
-                                entry.get_mut().row = new;
-                                changed = true;
-                            }
-                            scratch.clear();
+        let n_words = self.pending_state.dirty_insert_shards.len();
+        let n_shards = self.hash.shard_data().n_shards();
+        for word_idx in 0..n_words {
+            let mut bits = self.pending_state.dirty_insert_shards[word_idx]
+                .swap(0, Ordering::AcqRel);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = word_idx * 64 + bit;
+                if idx >= n_shards {
+                    break;
+                }
+                let outer_shard = ShardId::from_usize(idx);
+                // Fast path: drain items directly in exact FIFO order without allocating a Vec
+                // when only inline rows are present.
+                while let Some(item) = self.pending_state.pending_rows[outer_shard].pop() {
+                    match item {
+                        PendingInsert::Inline(hash, query) => {
+                            changed |= self.serial_insert_one(
+                                outer_shard,
+                                hash,
+                                &query,
+                                exec_state,
+                                &mut scratch,
+                            );
                         }
-                        Entry::Vacant(entry) => {
-                            let new = self.data.add_row(query);
-                            update_sort_offsets(self.sort_by, query, new, &mut self.offsets);
-                            entry.insert(TableEntry { hash, row: new });
-                            changed = true;
+                        PendingInsert::Batch(buf) => {
+                            self.hash.mut_shards()[idx]
+                                .reserve(buf.len(), TableEntry::raw_probe_hash);
+                            for (hash, query) in buf.rows_hashed() {
+                                changed |= self.serial_insert_one(
+                                    outer_shard,
+                                    hash,
+                                    query,
+                                    exec_state,
+                                    &mut scratch,
+                                );
+                            }
                         }
                     }
                 }
@@ -900,6 +1016,9 @@ impl SortedWritesTable {
     }
 
     fn parallel_insert(&mut self, exec_state: &ExecutionState, checker: SortChecker) -> bool {
+        for word in self.pending_state.dirty_insert_shards.iter() {
+            word.store(0, Ordering::Relaxed);
+        }
         // Parallel insert uses one giant parallel foreach. We have updates
         // pre-sharded, and one logical thread can process updates for each
         // shard independently. Updates happen in three phases, which comments
@@ -916,8 +1035,8 @@ impl SortedWritesTable {
             let mut exec_state = exec_state.clone();
             let mut scratch = with_pool_set(|ps| ps.get::<Vec<Value>>());
             let queue = &pending_rows[shard_id];
-            let buffers = drain_queue(queue);
-            let incoming = buffers.iter().map(HashedRowBuffer::len).sum();
+            let items = drain_queue(queue);
+            let incoming = items.iter().map(PendingInsert::len).sum();
             shard.reserve(incoming, TableEntry::raw_probe_hash);
             let mut marked_stale = 0usize;
             let mut staged = CoalescedInsertBatch::new(n_keys, n_cols, PARALLEL_INSERT_BATCH_SIZE);
@@ -1031,13 +1150,25 @@ impl SortedWritesTable {
             //   reservation.
             // * Apply each live row to the exclusively owned destination
             //   shard in `flush_insert_batch`.
-            for buf in &buffers {
-                for (hash, row) in buf.rows_hashed() {
-                    staged.insert_hashed(hash, row, |cur, new, out| {
-                        (merge)(&mut exec_state, cur, new, out)
-                    });
-                    if staged.physical_len() >= PARALLEL_INSERT_BATCH_SIZE {
-                        flush_insert_batch!();
+            for item in &items {
+                match item {
+                    PendingInsert::Inline(hash, row) => {
+                        staged.insert_hashed(*hash, row, |cur, new, out| {
+                            (merge)(&mut exec_state, cur, new, out)
+                        });
+                        if staged.physical_len() >= PARALLEL_INSERT_BATCH_SIZE {
+                            flush_insert_batch!();
+                        }
+                    }
+                    PendingInsert::Batch(buf) => {
+                        for (hash, row) in buf.rows_hashed() {
+                            staged.insert_hashed(hash, row, |cur, new, out| {
+                                (merge)(&mut exec_state, cur, new, out)
+                            });
+                            if staged.physical_len() >= PARALLEL_INSERT_BATCH_SIZE {
+                                flush_insert_batch!();
+                            }
+                        }
                     }
                 }
             }
@@ -1371,16 +1502,25 @@ unsafe fn mark_rows_stale(data: &RowBuffer, rows: &[RowId]) {
 
 /// A simple struct for packaging up pending mutations to a `SortedWritesTable`.
 struct PendingState {
-    pending_rows: DenseIdMap<ShardId, SegQueue<HashedRowBuffer>>,
+    pending_rows: DenseIdMap<ShardId, SegQueue<PendingInsert>>,
     pending_removals: DenseIdMap<ShardId, SegQueue<HashedRowBuffer>>,
     pending_known_removals: DenseIdMap<ShardId, SegQueue<Vec<KnownRemoval>>>,
+    dirty_insert_shards: Box<[AtomicU64]>,
+    dirty_removal_shards: Box<[AtomicU64]>,
     total_removals: AtomicUsize,
     total_rows: AtomicUsize,
 }
 
 impl PendingState {
+    #[inline]
+    fn mark_dirty(bits: &[AtomicU64], shard: ShardId) {
+        let idx = shard.index();
+        bits[idx / 64].fetch_or(1u64 << (idx % 64), Ordering::Release);
+    }
+
     fn new(shard_data: ShardData) -> PendingState {
         let n_shards = shard_data.n_shards();
+        let n_words = n_shards.div_ceil(64).max(1);
         let mut pending_rows = DenseIdMap::with_capacity(n_shards);
         let mut pending_removals = DenseIdMap::with_capacity(n_shards);
         let mut pending_known_removals = DenseIdMap::with_capacity(n_shards);
@@ -1394,6 +1534,8 @@ impl PendingState {
             pending_rows,
             pending_removals,
             pending_known_removals,
+            dirty_insert_shards: (0..n_words).map(|_| AtomicU64::new(0)).collect(),
+            dirty_removal_shards: (0..n_words).map(|_| AtomicU64::new(0)).collect(),
             total_removals: AtomicUsize::new(0),
             total_rows: AtomicUsize::new(0),
         }
@@ -1409,6 +1551,12 @@ impl PendingState {
 
         for (_, queue) in self.pending_known_removals.iter() {
             while queue.pop().is_some() {}
+        }
+        for w in self.dirty_insert_shards.iter() {
+            w.store(0, Ordering::Relaxed);
+        }
+        for w in self.dirty_removal_shards.iter() {
+            w.store(0, Ordering::Relaxed);
         }
         self.total_rows.store(0, Ordering::Relaxed);
         self.total_removals.store(0, Ordering::Relaxed);
@@ -1460,10 +1608,23 @@ impl PendingState {
             pending_known_removals.insert(shard, new_queue);
         }
 
+        let dirty_insert_shards = self
+            .dirty_insert_shards
+            .iter()
+            .map(|w| AtomicU64::new(w.load(Ordering::Acquire)))
+            .collect();
+        let dirty_removal_shards = self
+            .dirty_removal_shards
+            .iter()
+            .map(|w| AtomicU64::new(w.load(Ordering::Acquire)))
+            .collect();
+
         PendingState {
             pending_rows,
             pending_removals,
             pending_known_removals,
+            dirty_insert_shards,
+            dirty_removal_shards,
             total_removals: AtomicUsize::new(self.total_removals.load(Ordering::Acquire)),
             total_rows: AtomicUsize::new(self.total_rows.load(Ordering::Acquire)),
         }

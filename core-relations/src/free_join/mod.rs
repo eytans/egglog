@@ -428,6 +428,18 @@ impl Counters {
     }
 }
 
+/// Reusable `Arc<AtomicBool>` for `ExecutionState::stop_match` on single-owner
+/// `&mut Database` fast paths. Cloning produces a fresh independent flag so
+/// cloned databases never alias each other's early-stop state.
+#[derive(Default)]
+struct ReusableStopFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Clone for ReusableStopFlag {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// A collection of tables and indexes over them.
 ///
 /// A database also owns the memory pools used by its tables.
@@ -452,6 +464,8 @@ pub struct Database {
     /// This is primarily used to determine whether or not to attempt to do some operations in
     /// parallel.
     total_size_estimate: usize,
+    /// Reusable early-stop flag for sequential `&mut self` fast paths.
+    reusable_stop_match: ReusableStopFlag,
 }
 
 impl Database {
@@ -694,15 +708,43 @@ impl Database {
     ///
     /// Useful for out-of-band insertions into the database.
     pub fn merge_all(&mut self) -> bool {
+        let first_batch = self.notification_list.reset();
+        if first_batch.is_empty() {
+            return false;
+        }
+        if first_batch.len() < 4 {
+            let mut touched_small: SmallVec<[TableId; 8]> = SmallVec::new();
+            for &t in &first_batch {
+                if !touched_small.contains(&t) {
+                    touched_small.push(t);
+                }
+            }
+            let changed = self.merge_simple_small(first_batch, &mut touched_small);
+            for table in touched_small {
+                if let Some(info) = self.tables.get_mut(table) {
+                    info.column_indexes.update(|_, ti| {
+                        Arc::get_mut(ti).unwrap().reset();
+                    });
+                    info.indexes.update(|_, ti| {
+                        Arc::get_mut(ti).unwrap().reset();
+                    });
+                }
+            }
+            return changed;
+        }
+
         let mut ever_changed = false;
         let do_parallel = parallelize_db_level_op(self.total_size_estimate);
         let mut to_merge = IndexSet::default();
         // Tables modified during this `merge_all` call. Only these need their cached indexes reset
         // at the end so future reads refresh them.
         let mut touched: IndexSet<TableId> = IndexSet::default();
+        let mut pending_batch = Some(first_batch);
         loop {
             to_merge.clear();
-            let to_merge_vec = self.notification_list.reset();
+            let to_merge_vec = pending_batch
+                .take()
+                .unwrap_or_else(|| self.notification_list.reset());
             touched.extend(to_merge_vec.iter().copied());
             if to_merge_vec.len() < 4 {
                 ever_changed |= self.merge_simple(to_merge_vec, &mut touched);
@@ -792,6 +834,37 @@ impl Database {
             }
         }
         ever_changed
+    }
+
+    fn merge_simple_small(
+        &mut self,
+        mut to_merge: SmallVec<[TableId; 4]>,
+        touched: &mut SmallVec<[TableId; 8]>,
+    ) -> bool {
+        let mut changed = false;
+        let stop_match = Arc::clone(&self.reusable_stop_match.0);
+        while !to_merge.is_empty() {
+            for table_id in to_merge.iter().copied() {
+                stop_match.store(false, Ordering::Relaxed);
+                let mut info = self.tables.unwrap_val(table_id);
+                self.total_size_estimate = self.total_size_estimate.wrapping_sub(info.table.len());
+                let mut es = ExecutionState::new_with_stop_match(
+                    self.read_only_view(),
+                    Default::default(),
+                    Arc::clone(&stop_match),
+                );
+                changed |= info.table.merge(&mut es).added || es.changed;
+                self.total_size_estimate = self.total_size_estimate.wrapping_add(info.table.len());
+                self.tables.insert(table_id, info);
+            }
+            to_merge = self.notification_list.reset();
+            for &t in &to_merge {
+                if !touched.contains(&t) {
+                    touched.push(t);
+                }
+            }
+        }
+        changed
     }
 
     /// A "fast path" merge method that is not optimized for parallelism and does not respect read

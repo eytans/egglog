@@ -250,6 +250,30 @@ impl From<Value> for MergeVal {
     }
 }
 
+/// Reusable scratch register file for the scalar action VM (`matches <= 32`).
+///
+/// Retained in the thread-local pool without shrinking `len` in release builds
+/// so rules with many branch-local variables never re-zero or reallocate the
+/// register file between firings. Every variable read in `run_instrs_scalar`
+/// is written either by the query bindings or by an earlier instruction in the
+/// same execution; debug builds still poison slots with `Value::stale()` on
+/// return to catch any violation.
+#[derive(Default)]
+pub(crate) struct ScalarVars(pub(crate) Vec<Value>);
+
+impl Clear for ScalarVars {
+    fn reuse(&self) -> bool {
+        self.0.capacity() > 0
+    }
+    fn clear(&mut self) {
+        #[cfg(debug_assertions)]
+        self.0.fill(Value::stale());
+    }
+    fn bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<Value>()
+    }
+}
+
 /// Bindings store a sequence of values for a given set of variables.
 ///
 /// The intent of bindings is to store a sequence of mappings from [`Variable`] to [`Value`], in a
@@ -305,6 +329,10 @@ impl Bindings {
                 );
             }
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.matches == 0
     }
 
     pub(crate) fn clear(&mut self) {
@@ -679,13 +707,21 @@ impl<'a> ExecutionState<'a> {
         db: DbView<'a>,
         buffers: DenseIdMap<TableId, Box<dyn MutationBuffer>>,
     ) -> Self {
+        Self::new_with_stop_match(db, buffers, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub(crate) fn new_with_stop_match(
+        db: DbView<'a>,
+        buffers: DenseIdMap<TableId, Box<dyn MutationBuffer>>,
+        stop_match: Arc<AtomicBool>,
+    ) -> Self {
         ExecutionState {
             predicted: Default::default(),
             db,
             counter_reservations: Default::default(),
             buffers: MutationBuffers::new(db.notification_list, buffers),
             changed: false,
-            stop_match: Arc::new(AtomicBool::new(false)),
+            stop_match,
         }
     }
 
@@ -939,16 +975,19 @@ impl ExecutionState<'_> {
         const SCALAR_BATCH_THRESHOLD: usize = 32;
         if bindings.matches <= SCALAR_BATCH_THRESHOLD {
             let n_vars = bindings.var_offsets.next_id().index();
-            let mut vars: SmallVec<[Value; 64]> = smallvec::smallvec![Value::stale(); n_vars];
+            let mut vars = with_pool_set(|ps| ps.get::<ScalarVars>());
+            if vars.0.len() < n_vars {
+                vars.0.resize(n_vars, Value::stale());
+            }
             let mut total = 0;
             for row in 0..bindings.matches {
                 if self.should_stop() {
                     break;
                 }
                 for (var, &start) in bindings.var_offsets.iter() {
-                    vars[var.index()] = bindings.data[start + row];
+                    vars.0[var.index()] = bindings.data[start + row];
                 }
-                total += self.run_instrs_scalar(instrs, &mut vars);
+                total += self.run_instrs_scalar(instrs, &mut vars.0);
             }
             return total;
         }
@@ -956,34 +995,25 @@ impl ExecutionState<'_> {
         // Vectorized execution for larger batch sizes
         let mut mask = with_pool_set(|ps| Mask::new(0..bindings.matches, ps));
         for instr in instrs {
-            if mask.is_empty() || self.should_stop() {
+            if mask.is_empty() {
                 return 0;
             }
             self.run_instr(&mut mask, instr, bindings);
         }
-        if self.should_stop() {
-            return 0;
-        }
         mask.count_ones()
     }
 
-    /// Execute `instrs` for a single binding map directly in scalar mode without
-    /// touching `Bindings` or allocating a `FixedBitSet` mask.
-    pub(crate) fn run_instrs_single_map(
+    /// Execute `instrs` directly against a pre-populated scalar variable slice.
+    pub(crate) fn run_instrs_scalar_vars(
         &mut self,
         instrs: &[Instr],
-        bindings: &DenseIdMap<Variable, Value>,
+        vars: &mut Vec<Value>,
     ) -> usize {
-        let mut vars: SmallVec<[Value; 64]> =
-            smallvec::smallvec![Value::stale(); bindings.next_id().index()];
-        for (var, &val) in bindings.iter() {
-            vars[var.index()] = val;
-        }
-        self.run_instrs_scalar(instrs, &mut vars)
+        self.run_instrs_scalar(instrs, vars)
     }
 
-    /// Zero-allocation scalar action VM for single-row matches (`matches == 1`).
-    fn run_instrs_scalar(&mut self, instrs: &[Instr], vars: &mut SmallVec<[Value; 64]>) -> usize {
+    /// Zero-allocation scalar action VM for small batches (`matches <= 32`).
+    fn run_instrs_scalar(&mut self, instrs: &[Instr], vars: &mut Vec<Value>) -> usize {
         #[inline(always)]
         fn eval_entry(vars: &[Value], entry: QueryEntry) -> Value {
             match entry {
@@ -992,7 +1022,7 @@ impl ExecutionState<'_> {
             }
         }
         #[inline(always)]
-        fn set_var(vars: &mut SmallVec<[Value; 64]>, dst: Variable, val: Value) {
+        fn set_var(vars: &mut Vec<Value>, dst: Variable, val: Value) {
             let idx = dst.index();
             if idx >= vars.len() {
                 vars.resize(idx + 1, Value::stale());
@@ -1530,16 +1560,10 @@ impl ExecutionState<'_> {
                         else_instrs
                     };
                     for sub in branch_instrs {
-                        if mask.is_empty() || self.should_stop() {
-                            if self.should_stop() {
-                                mask.clear();
-                            }
+                        if mask.is_empty() {
                             break;
                         }
                         self.run_instr(mask, sub, bindings);
-                    }
-                    if self.should_stop() {
-                        mask.clear();
                     }
                 }
                 QueryEntry::Var(v) => {
@@ -1549,27 +1573,26 @@ impl ExecutionState<'_> {
                     else_mask.symmetric_difference(mask);
                     if !then_mask.is_empty() {
                         for sub in then_instrs {
-                            if then_mask.is_empty() || self.should_stop() {
+                            if then_mask.is_empty() {
                                 break;
                             }
                             self.run_instr(&mut then_mask, sub, bindings);
                         }
                     }
                     if self.should_stop() {
-                        mask.clear();
+                        // Do not run skipped `else_mask` rows or let them leak into
+                        // post-branch instructions, while keeping surviving `then_mask`
+                        // rows so non-failing early-stop match counts stay exact.
+                        *mask = then_mask;
                         return;
                     }
                     if !else_mask.is_empty() {
                         for sub in else_instrs {
-                            if else_mask.is_empty() || self.should_stop() {
+                            if else_mask.is_empty() {
                                 break;
                             }
                             self.run_instr(&mut else_mask, sub, bindings);
                         }
-                    }
-                    if self.should_stop() {
-                        mask.clear();
-                        return;
                     }
                     then_mask.union(&else_mask);
                     *mask = then_mask;

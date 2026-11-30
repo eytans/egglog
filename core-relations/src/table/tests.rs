@@ -871,3 +871,44 @@ fn parallel_compaction_matches_serial_at_partial_rank_block_boundaries() {
         }
     });
 }
+
+#[test]
+fn mixed_batch_and_inline_buffers_preserve_fifo_and_sort_order() {
+    let mut table = SortedWritesTable::new(
+        1,
+        3,
+        ColumnId::new(2),
+        vec![],
+        Box::new(|_, old, new, out| {
+            if old[1] == new[1] {
+                false
+            } else {
+                out.extend_from_slice(new);
+                true
+            }
+        }),
+    );
+    // Buffer 1 (> 4 rows -> spills to PendingInsert::Batch) with timestamp 1
+    {
+        let mut buf1 = table.new_buffer();
+        for k in 0..8 {
+            buf1.stage_insert(&[v(k), v(100 + k), v(1)]);
+        }
+    }
+    // Buffer 2 (<= 4 rows -> stays PendingInsert::Inline) with timestamp 2, colliding on key 0
+    {
+        let mut buf2 = table.new_buffer();
+        buf2.stage_insert(&[v(0), v(999), v(2)]);
+        buf2.stage_insert(&[v(100), v(777), v(2)]);
+    }
+    let db = crate::Database::new();
+    let mut es = crate::ExecutionState::new(db.read_only_view(), Default::default());
+    assert!(table.merge(&mut es).added);
+    // Newer Buffer 2 value must win over older Buffer 1 value on key 0, and timestamp order stays monotonic.
+    assert_eq!(table.get_row_column(&[v(0)], ColumnId::new(1)), Some(v(999)));
+    assert_eq!(table.get_row_column(&[v(0)], ColumnId::new(2)), Some(v(2)));
+    assert_eq!(
+        table.get_row_column(&[v(100)], ColumnId::new(1)),
+        Some(v(777))
+    );
+}

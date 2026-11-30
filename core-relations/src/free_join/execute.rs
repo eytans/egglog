@@ -733,14 +733,21 @@ impl Database {
         if groups.is_empty() {
             return (false, None);
         }
-        let exec_state = ExecutionState::new(self.read_only_view_with(context), Default::default());
-        let mut flush_state = exec_state.clone();
+        self.reusable_stop_match
+            .0
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let stop_match = Arc::clone(&self.reusable_stop_match.0);
+        let mut flush_state = ExecutionState::new_with_stop_match(
+            self.read_only_view_with(context),
+            Default::default(),
+            Arc::clone(&stop_match),
+        );
         let mut fallback_arena: Option<SharedArena> = None;
-        let mut reusable_bindings = Bindings::new(LOCAL_ACTION_BATCH_SIZE);
+        let mut reusable_bindings: Option<Bindings> = None;
         let mut matched_group = None;
 
         for (group_idx, (cached, variants)) in groups.iter().enumerate() {
-            if exec_state.should_stop() {
+            if flush_state.should_stop() {
                 break;
             }
             if variants.is_empty() {
@@ -751,13 +758,15 @@ impl Database {
                 state: ActionState {
                     n_runs: 0,
                     len: 0,
-                    bindings: mem::replace(&mut reusable_bindings, Bindings::new(0)),
+                    bindings: reusable_bindings
+                        .take()
+                        .unwrap_or_else(|| Bindings::new(LOCAL_ACTION_BATCH_SIZE)),
                 },
                 matches: 0,
             };
 
             for extra_constraints in *variants {
-                if exec_state.should_stop() {
+                if flush_state.should_stop() {
                     break;
                 }
                 if let Some(handled) = self.try_run_two_atom_pk_fast(
@@ -773,26 +782,37 @@ impl Database {
                 // General fallback: evaluate the cached plan directly with stack headers
                 // (no Plan / SymbolMap / ActionInfo / RuleSet cloning, no TrieCache in DF mode).
                 let arena = fallback_arena.get_or_insert_with(SharedArena::new);
-                let join_state = JoinState::new(self, exec_state.seed(), None, arena);
+                let seed_state = ExecutionState::new_with_stop_match(
+                    self.read_only_view_with(context),
+                    Default::default(),
+                    Arc::clone(&stop_match),
+                );
+                let join_state = JoinState::new(self, seed_state.seed(), None, arena);
                 self.run_cached_plan_with_extra_constraints(
                     cached,
                     extra_constraints,
                     &join_state,
                     &mut action_buf,
                 );
-                if cached.actions.used_vars.is_empty() && action_buf.state.len > 0 && !exec_state.should_stop() {
+                if cached.actions.used_vars.is_empty()
+                    && action_buf.state.len > 0
+                    && !flush_state.should_stop()
+                {
                     action_buf.flush(&mut flush_state);
                 }
             }
 
-            if !exec_state.should_stop() {
+            if !flush_state.should_stop() && action_buf.state.len > 0 {
                 action_buf.flush(&mut flush_state);
             }
             let group_matches = action_buf.matches;
-            reusable_bindings = action_buf.state.bindings;
-            reusable_bindings.clear();
+            let mut b = action_buf.state.bindings;
+            if !b.is_empty() {
+                b.clear();
+            }
+            reusable_bindings = Some(b);
 
-            if exec_state.should_stop() {
+            if flush_state.should_stop() {
                 break;
             }
             if depth_first && group_matches > 0 {
@@ -802,7 +822,7 @@ impl Database {
         }
 
         drop(flush_state);
-        drop(exec_state);
+        drop(stop_match);
         drop(fallback_arena);
         let changed = self.merge_all();
         (changed, matched_group)
@@ -1083,19 +1103,32 @@ impl Database {
                 }
             }
 
-            // Populate bindings for all bound variables and verify `used_vars` safety invariant.
-            let mut bindings = DenseIdMap::<Variable, Value>::default();
+            // Populate bindings directly into a pooled `ScalarVars` register file and verify
+            // `used_vars` without allocating or zero-filling on every step.
+            let mut vars = with_pool_set(|ps| ps.get::<crate::action::ScalarVars>());
+            let mut bound: SmallVec<[bool; 16]> = SmallVec::new();
+            let mut insert_var = |var: Variable, val: Value| {
+                let idx = var.index();
+                if idx >= vars.0.len() {
+                    vars.0.resize(idx + 1, Value::stale());
+                }
+                if idx >= bound.len() {
+                    bound.resize(idx + 1, false);
+                }
+                vars.0[idx] = val;
+                bound[idx] = true;
+            };
             for (d_col, var) in drive_atom.var_columns.iter() {
-                bindings.insert(var, drive_row[d_col.index()]);
+                insert_var(var, drive_row[d_col.index()]);
             }
             for (p_col, var) in probe_atom.var_columns.iter() {
-                bindings.insert(var, probe_row.vals[p_col.index()]);
+                insert_var(var, probe_row.vals[p_col.index()]);
             }
             if !cached
                 .actions
                 .used_vars
                 .iter()
-                .all(|v| bindings.get(*v).is_some())
+                .all(|v| bound.get(v.index()).copied().unwrap_or(false))
             {
                 return None;
             }
@@ -1108,7 +1141,7 @@ impl Database {
                     return Some(());
                 }
             }
-            let succeeded = flush_state.run_instrs_single_map(&cached.actions.instrs, &bindings);
+            let succeeded = flush_state.run_instrs_scalar_vars(&cached.actions.instrs, &mut vars.0);
             action_buf.matches += succeeded;
             return Some(());
         }
