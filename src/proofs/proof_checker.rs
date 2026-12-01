@@ -155,6 +155,12 @@ pub(crate) fn process_actions(
                 )
                 .into());
             }
+            GenericAction::Switch(_, _, _, _) => {
+                return Err(ProofCheckErrorKind::UnsupportedAction(
+                    "switch actions are not supported in proof checking".to_string(),
+                )
+                .into());
+            }
         }
     }
 

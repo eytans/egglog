@@ -464,6 +464,67 @@ impl RuleBuilder<'_> {
         Ok(())
     }
 
+    /// Multi-way O(1) dispatch on an `i64` `QueryEntry`.
+    pub fn switch<E, F>(
+        &mut self,
+        scrutinee: QueryEntry,
+        cases: Vec<(Value, Option<i64>, F)>,
+        default_fn: impl FnOnce(&mut Self) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnOnce(&mut Self) -> std::result::Result<(), E>,
+    {
+        let saved = std::mem::take(&mut self.query.add_rule);
+        let mut case_cbs: Vec<(Value, Option<i64>, Vec<_>)> = Vec::with_capacity(cases.len());
+        let mut first_err: Option<E> = None;
+
+        for (val, opt_i64, arm_fn) in cases {
+            if first_err.is_none() {
+                if let Err(e) = arm_fn(self) {
+                    first_err = Some(e);
+                }
+            }
+            let cbs = std::mem::take(&mut self.query.add_rule);
+            case_cbs.push((val, opt_i64, cbs));
+        }
+        if first_err.is_none() {
+            if let Err(e) = default_fn(self) {
+                first_err = Some(e);
+            }
+        }
+        let default_cbs = std::mem::take(&mut self.query.add_rule);
+        self.query.add_rule = saved;
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+
+        self.query.add_rule.push(Box::new(move |inner, rb| {
+            let scrut_val = inner.convert(&scrutinee);
+            let mapped = case_cbs
+                .iter()
+                .map(|(val, opt_i64, cbs)| {
+                    (
+                        *val,
+                        *opt_i64,
+                        move |inner: &mut _, rb: &mut core_relations::RuleBuilder<'_, '_>| {
+                            for cb in cbs {
+                                cb(inner, rb)?;
+                            }
+                            Ok(())
+                        },
+                    )
+                })
+                .collect();
+            rb.switch(scrut_val, inner, mapped, |inner, rb| {
+                for cb in &default_cbs {
+                    cb(inner, rb)?;
+                }
+                Ok(())
+            })
+        }));
+        Ok(())
+    }
+
     /// Add the given table atom to query. As elsewhere in the crate, the last
     /// argument is the "return value" of the function. Can also optionally
     /// check the subsumption bit.

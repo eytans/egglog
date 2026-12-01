@@ -33,7 +33,9 @@ impl BaseSort for I64Sort {
         add_literal_prim!(eg, "*" = |a: i64, b: i64| -?> i64 { a.checked_mul(b) });
         eg.register_builtin_prim_op("*", egglog_bridge::BuiltinPrimOp::MulI64);
         add_literal_prim!(eg, "/" = |a: i64, b: i64| -?> i64 { a.checked_div(b) });
+        eg.register_builtin_prim_op("/", egglog_bridge::BuiltinPrimOp::DivI64);
         add_literal_prim!(eg, "%" = |a: i64, b: i64| -?> i64 { a.checked_rem(b) });
+        eg.register_builtin_prim_op("%", egglog_bridge::BuiltinPrimOp::RemI64);
 
         add_literal_prim!(eg, "&" = |a: i64, b: i64| -> i64 { a & b });
         eg.register_builtin_prim_op("&", egglog_bridge::BuiltinPrimOp::BitAndI64);

@@ -3220,6 +3220,39 @@ impl<'a> BackendRule<'a> {
                         },
                     )?;
                 }
+                core::GenericCoreAction::Switch(_span, scrutinee, cases, default_actions) => {
+                    let scrut_entry = resolve_entry(rb, entries, scrutinee);
+                    let mut case_builders = Vec::with_capacity(cases.len());
+                    for (k, arm_actions) in cases {
+                        let key_val = rb.egraph().base_values().get::<i64>(*k);
+                        let mut arm_entries = entries.clone();
+                        case_builders.push((
+                            key_val,
+                            Some(*k),
+                            move |rb: &mut egglog_bridge::RuleBuilder<'_>| {
+                                Self::compile_actions(
+                                    rb,
+                                    functions,
+                                    type_info,
+                                    read_contexts,
+                                    &mut arm_entries,
+                                    arm_actions,
+                                )
+                            },
+                        ));
+                    }
+                    let mut def_entries = entries.clone();
+                    rb.switch(scrut_entry, case_builders, |rb| {
+                        Self::compile_actions(
+                            rb,
+                            functions,
+                            type_info,
+                            read_contexts,
+                            &mut def_entries,
+                            default_actions,
+                        )
+                    })?;
+                }
             }
         }
         Ok(())
@@ -4110,5 +4143,149 @@ mod tests {
             )
             .is_err()
         );
+
+        // DivI64 / RemI64: negative truncation, boxed operands, div-by-zero error
+        let mut div_eg = EGraph::default();
+        div_eg
+            .parse_and_run_program(
+                None,
+                r#"
+                (function d (i64) i64 :merge new)
+                (function t (i64) i64 :no-merge)
+                (set (t 0) -7)
+                (set (t 1) 4611686018427387904)
+                (rule ((= a (t 0)) (= big (t 1)))
+                      ((set (d 0) (/ a 2))
+                       (set (d 1) (% a 2))
+                       (set (d 2) (/ big 2))
+                       (set (d 3) (% big 3))))
+                (run 1)
+                (check (= (d 0) -3))
+                (check (= (d 1) -1))
+                (check (= (d 2) 2305843009213693952))
+                (check (= (d 3) 1))
+                "#,
+            )
+            .unwrap();
+
+        let mut dz = EGraph::default();
+        assert!(
+            dz.parse_and_run_program(
+                None,
+                r#"
+                (function f () i64 :merge new)
+                (function t () i64 :no-merge)
+                (set (t) 0)
+                (rule ((= z (t))) ((set (f) (/ 10 z))))
+                (run 1)
+                "#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_switch_action_dense_sparse_vectorized_and_errors() {
+        // 1. Dense jump table with negative/positive keys, default, omitted default, and arm-local lets
+        let mut eg = EGraph::default();
+        eg.parse_and_run_program(
+            None,
+            r#"
+            (function inp (i64) i64 :no-merge)
+            (function out (i64) i64 :merge new)
+            (set (inp 0) -2)
+            (set (inp 1) 0)
+            (set (inp 2) 3)
+            (set (inp 3) 99)
+            (set (inp 4) 9223372036854775807) ;; boxed i64 -> must hit default
+            (rule ((= v (inp k)))
+                  ((switch v
+                     (-2 (let tmp (+ k 100)) (set (out k) tmp))
+                     (0  (let tmp (+ k 200)) (set (out k) tmp))
+                     (3  (let tmp (+ k 300)) (set (out k) tmp))
+                     (default (set (out k) -1)))))
+            (run 1)
+            (check (= (out 0) 100))
+            (check (= (out 1) 201))
+            (check (= (out 2) 302))
+            (check (= (out 3) -1))
+            (check (= (out 4) -1))
+            "#,
+        )
+        .unwrap();
+
+        // 2. Sparse keys (span > 256) including boxed i64::MAX
+        let mut sparse_eg = EGraph::default();
+        sparse_eg
+            .parse_and_run_program(
+                None,
+                r#"
+                (function inp (i64) i64 :no-merge)
+                (function out (i64) i64 :merge new)
+                (set (inp 0) 0)
+                (set (inp 1) 1000000)
+                (set (inp 2) 9223372036854775807)
+                (set (inp 3) 42)
+                (rule ((= v (inp k)))
+                      ((switch v
+                         (0 (set (out k) 10))
+                         (1000000 (set (out k) 20))
+                         (9223372036854775807 (set (out k) 30))
+                         (default (set (out k) 40)))))
+                (run 1)
+                (check (= (out 0) 10))
+                (check (= (out 1) 20))
+                (check (= (out 2) 30))
+                (check (= (out 3) 40))
+                "#,
+            )
+            .unwrap();
+
+        // 3. Vectorized (> 32 rows) execution + early stop isolation
+        let mut vec_eg = EGraph::default();
+        let mut prog = String::from(
+            "(function inp (i64) i64 :no-merge)\n(function out (i64) i64 :merge new)\n",
+        );
+        for i in 0..48 {
+            prog.push_str(&format!("(set (inp {i}) {})\n", i % 5));
+        }
+        prog.push_str(
+            r#"
+            (rule ((= v (inp k)))
+                  ((switch v
+                     (0 (set (out k) 100))
+                     (1 (set (out k) 101))
+                     (2 (set (out k) 102))
+                     (default (set (out k) 199)))))
+            (run 1)
+            (check (= (out 0) 100))
+            (check (= (out 1) 101))
+            (check (= (out 2) 102))
+            (check (= (out 3) 199))
+            (check (= (out 47) 102))
+            "#,
+        );
+        vec_eg.parse_and_run_program(None, &prog).unwrap();
+
+        // 4. Duplicate key & duplicate default parse errors + type error on bool scrutinee
+        let mut err_eg = EGraph::default();
+        assert!(err_eg
+            .parse_and_run_program(
+                None,
+                "(function f () i64 :merge new)\n(rule ((= x (f))) ((switch x (1 (set (f) 2)) (1 (set (f) 3)))))"
+            )
+            .is_err());
+        assert!(err_eg
+            .parse_and_run_program(
+                None,
+                "(function f () i64 :merge new)\n(rule ((= x (f))) ((switch x (default (set (f) 2)) (default (set (f) 3)))))"
+            )
+            .is_err());
+        assert!(err_eg
+            .parse_and_run_program(
+                None,
+                "(function f () bool :merge new)\n(rule ((= x (f))) ((switch x (1 (set (f) true)))))"
+            )
+            .is_err());
     }
 }

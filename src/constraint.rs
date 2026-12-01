@@ -689,6 +689,18 @@ impl Assignment<AtomTerm, ArcSort> {
                 self.annotate_actions(then_actions, typeinfo, ctx)?,
                 self.annotate_actions(else_actions, typeinfo, ctx)?,
             )),
+            GenericAction::Switch(span, scrutinee, cases, default_actions) => {
+                let mut annotated_cases = Vec::with_capacity(cases.len());
+                for (k, acts) in cases {
+                    annotated_cases.push((*k, self.annotate_actions(acts, typeinfo, ctx)?));
+                }
+                Ok(ResolvedAction::Switch(
+                    span.clone(),
+                    self.annotate_expr(scrutinee, typeinfo, ctx)?,
+                    annotated_cases,
+                    self.annotate_actions(default_actions, typeinfo, ctx)?,
+                ))
+            }
         }
     }
 
@@ -773,6 +785,12 @@ impl Problem<AtomTerm, ArcSort> {
                 CoreAction::If(_, _, then_actions, else_actions) => {
                     self.add_actions(then_actions, typeinfo, symbol_gen, ctx)?;
                     self.add_actions(else_actions, typeinfo, symbol_gen, ctx)?;
+                }
+                CoreAction::Switch(_, _, cases, default_actions) => {
+                    for (_, acts) in cases {
+                        self.add_actions(acts, typeinfo, symbol_gen, ctx)?;
+                    }
+                    self.add_actions(default_actions, typeinfo, symbol_gen, ctx)?;
                 }
                 _ => (),
             }
@@ -866,6 +884,17 @@ impl CoreAction {
                 Ok(
                     get_literal_and_global_constraints(std::slice::from_ref(cond), typeinfo)
                         .chain(once(constraint::assign(cond.clone(), bool_sort)))
+                        .collect(),
+                )
+            }
+            CoreAction::Switch(span, scrutinee, _, _) => {
+                let i64_sort = typeinfo
+                    .get_sort_by_name("i64")
+                    .ok_or_else(|| TypeError::UndefinedSort("i64".to_string(), span.clone()))?
+                    .clone();
+                Ok(
+                    get_literal_and_global_constraints(std::slice::from_ref(scrutinee), typeinfo)
+                        .chain(once(constraint::assign(scrutinee.clone(), i64_sort)))
                         .collect(),
                 )
             }

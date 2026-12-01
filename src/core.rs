@@ -500,6 +500,12 @@ pub enum GenericCoreAction<Head, Leaf> {
         GenericCoreActions<Head, Leaf>,
         GenericCoreActions<Head, Leaf>,
     ),
+    Switch(
+        Span,
+        GenericAtomTerm<Leaf>,
+        Vec<(i64, GenericCoreActions<Head, Leaf>)>,
+        GenericCoreActions<Head, Leaf>,
+    ),
 }
 
 pub type CoreAction = GenericCoreAction<String, String>;
@@ -580,6 +586,13 @@ where
                     free_vars.extend(then_actions.get_free_vars());
                     free_vars.extend(else_actions.get_free_vars());
                     add_from_atom(&mut free_vars, cond);
+                }
+                GenericCoreAction::Switch(_span, scrutinee, cases, default_actions) => {
+                    for (_, acts) in cases {
+                        free_vars.extend(acts.get_free_vars());
+                    }
+                    free_vars.extend(default_actions.get_free_vars());
+                    add_from_atom(&mut free_vars, scrutinee);
                 }
             }
         }
@@ -816,6 +829,47 @@ where
                         mapped_cond,
                         mapped_then,
                         mapped_else,
+                    ));
+                }
+                GenericAction::Switch(span, scrutinee, cases, default_actions) => {
+                    let mapped_scrut = scrutinee.to_core_actions(ctx, &mut norm_actions)?;
+                    let scrut_atom = mapped_scrut.get_corresponding_var_or_lit(typeinfo);
+
+                    let mut norm_cases = Vec::with_capacity(cases.len());
+                    let mut mapped_cases = Vec::with_capacity(cases.len());
+                    for (k, arm_actions) in cases {
+                        let mut arm_binding = ctx.binding.clone();
+                        let mut arm_ctx = CoreActionContext::new(
+                            typeinfo,
+                            &mut arm_binding,
+                            ctx.fresh_gen,
+                            union_to_set_optimization,
+                        );
+                        let (norm_arm, mapped_arm) = arm_actions.to_core_actions(&mut arm_ctx)?;
+                        norm_cases.push((*k, norm_arm));
+                        mapped_cases.push((*k, mapped_arm));
+                    }
+
+                    let mut def_binding = ctx.binding.clone();
+                    let mut def_ctx = CoreActionContext::new(
+                        typeinfo,
+                        &mut def_binding,
+                        ctx.fresh_gen,
+                        union_to_set_optimization,
+                    );
+                    let (norm_def, mapped_def) = default_actions.to_core_actions(&mut def_ctx)?;
+
+                    norm_actions.push(GenericCoreAction::Switch(
+                        span.clone(),
+                        scrut_atom,
+                        norm_cases,
+                        norm_def,
+                    ));
+                    mapped_actions.0.push(GenericAction::Switch(
+                        span.clone(),
+                        mapped_scrut,
+                        mapped_cases,
+                        mapped_def,
                     ));
                 }
             }

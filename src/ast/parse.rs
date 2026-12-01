@@ -1035,6 +1035,60 @@ impl Parser {
                     );
                 }
             },
+            "switch" => {
+                if tail.len() < 2 {
+                    return error!(
+                        span,
+                        "usage: (switch <expr> (<i64> <action>*)* [(default <action>*)])"
+                    );
+                }
+                let scrutinee = self.parse_expr(&tail[0])?;
+                let mut cases: Vec<(i64, Actions)> = Vec::new();
+                let mut seen_keys = std::collections::HashSet::new();
+                let mut default_actions: Option<Actions> = None;
+                for arm_sexp in &tail[1..] {
+                    let arm_list = arm_sexp.expect_list("switch arm")?;
+                    if arm_list.is_empty() {
+                        return error!(arm_sexp.span(), "switch arm cannot be empty");
+                    }
+                    let arm_actions = map_fallible(&arm_list[1..], self, Self::parse_action)?
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    match &arm_list[0] {
+                        Sexp::Literal(Literal::Int(k), key_span) => {
+                            if !seen_keys.insert(*k) {
+                                return error!(
+                                    key_span.clone(),
+                                    "duplicate switch case key {k}"
+                                );
+                            }
+                            cases.push((*k, Actions::new(arm_actions)));
+                        }
+                        Sexp::Atom(sym, def_span) if sym.as_ref() == "default" => {
+                            if default_actions.is_some() {
+                                return error!(
+                                    def_span.clone(),
+                                    "duplicate default arm in switch"
+                                );
+                            }
+                            default_actions = Some(Actions::new(arm_actions));
+                        }
+                        other => {
+                            return error!(
+                                other.span(),
+                                "expected integer literal or `default` in switch arm"
+                            );
+                        }
+                    }
+                }
+                vec![Action::Switch(
+                    span,
+                    scrutinee,
+                    cases,
+                    default_actions.unwrap_or_default(),
+                )]
+            }
             _ => vec![Action::Expr(span, self.parse_expr(sexp)?)],
         })
     }

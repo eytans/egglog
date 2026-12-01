@@ -46,6 +46,21 @@ impl Mask {
         Mask { data }
     }
 
+    pub(super) fn empty(len: usize, ps: &PoolSet) -> Mask {
+        let mut data = ps.get::<FixedBitSet>();
+        data.grow(len);
+        data.clear();
+        Mask { data }
+    }
+
+    pub(super) fn set_bit(&mut self, idx: usize) {
+        self.data.insert(idx);
+    }
+
+    pub(super) fn ones(&self) -> fixedbitset::Ones<'_> {
+        self.data.ones()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.data.is_clear()
     }

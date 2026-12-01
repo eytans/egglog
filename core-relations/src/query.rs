@@ -866,6 +866,89 @@ impl RuleBuilder<'_, '_> {
         Ok(())
     }
 
+    /// Multi-way O(1) dispatch on an `i64` `QueryEntry`.
+    /// Each entry in `cases` pairs an exact case `Value` (plus its raw `i64` key if
+    /// unboxed) with an action-builder closure; `default_fn` builds the fallback arm.
+    pub fn switch<S, E, F>(
+        &mut self,
+        scrutinee: QueryEntry,
+        state: &mut S,
+        cases: Vec<(Value, Option<i64>, F)>,
+        default_fn: impl FnOnce(&mut S, &mut Self) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        F: FnOnce(&mut S, &mut Self) -> Result<(), E>,
+    {
+        self.qb.mark_used(&[scrutinee]);
+        let saved = std::mem::take(&mut self.qb.instrs);
+
+        let mut arms = Vec::with_capacity(cases.len());
+        let mut keys_val = Vec::with_capacity(cases.len());
+        let mut keys_i64 = Vec::with_capacity(cases.len());
+        let mut all_unboxed = !cases.is_empty();
+        let mut first_err: Option<E> = None;
+
+        for (val, opt_i64, arm_fn) in cases {
+            if first_err.is_none() {
+                if let Err(e) = arm_fn(state, self) {
+                    first_err = Some(e);
+                }
+            }
+            let mut arm_instrs = std::mem::take(&mut self.qb.instrs);
+            arms.push(std::mem::take(&mut *arm_instrs));
+            keys_val.push(val);
+            match opt_i64 {
+                Some(k) if ((k << 1) >> 1) == k => keys_i64.push(k),
+                _ => all_unboxed = false,
+            }
+        }
+
+        if first_err.is_none() {
+            if let Err(e) = default_fn(state, self) {
+                first_err = Some(e);
+            }
+        }
+        let mut default_instrs = std::mem::take(&mut self.qb.instrs);
+        self.qb.instrs = saved;
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+
+        let mut min_key = 0i64;
+        let mut jump_table = Vec::new();
+        let mut sparse_cases = Vec::new();
+        if all_unboxed {
+            let min_k = *keys_i64.iter().min().unwrap();
+            let max_k = *keys_i64.iter().max().unwrap();
+            if let Some(span) = max_k.checked_sub(min_k) {
+                if (0..=256).contains(&span) {
+                    min_key = min_k;
+                    jump_table.resize((span + 1) as usize, None);
+                    for (idx, k) in keys_i64.into_iter().enumerate() {
+                        jump_table[(k - min_k) as usize].get_or_insert(idx as u32);
+                    }
+                }
+            }
+        }
+        if jump_table.is_empty() {
+            sparse_cases = keys_val
+                .into_iter()
+                .enumerate()
+                .map(|(idx, v)| (v, idx as u32))
+                .collect();
+        }
+
+        self.qb.instrs.push(Instr::Switch {
+            scrutinee,
+            min_key,
+            jump_table,
+            sparse_cases,
+            arms,
+            default_instrs: std::mem::take(&mut *default_instrs),
+        });
+        Ok(())
+    }
+
     /// Continue execution iff the two arguments are equal.
     pub fn assert_eq(&mut self, l: QueryEntry, r: QueryEntry) {
         self.qb.instrs.push(Instr::AssertEq(l, r));

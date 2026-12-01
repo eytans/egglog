@@ -151,6 +151,22 @@ impl Names {
                     Ok(())
                 })
             }
+            ResolvedAction::Switch(_, _, cases, default_actions) => {
+                for (_, acts) in cases {
+                    self.with_scope(|names| {
+                        for a in acts.iter() {
+                            names.check_shadowing_action(a)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                self.with_scope(|names| {
+                    for a in default_actions.iter() {
+                        names.check_shadowing_action(a)?;
+                    }
+                    Ok(())
+                })
+            }
             _ => Ok(()),
         }
     }

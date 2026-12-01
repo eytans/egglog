@@ -1011,6 +1011,13 @@ impl TypeInfo {
                     self.check_no_function_lookups_in_actions(then_actions)?;
                     self.check_no_function_lookups_in_actions(else_actions)?;
                 }
+                GenericAction::Switch(_, scrutinee, cases, default_actions) => {
+                    self.check_lookup_expr(scrutinee)?;
+                    for (_, acts) in cases {
+                        self.check_no_function_lookups_in_actions(acts)?;
+                    }
+                    self.check_no_function_lookups_in_actions(default_actions)?;
+                }
             }
         }
         Ok(())
@@ -1323,7 +1330,7 @@ fn rename_branch_lets(
     fn has_if(actions: &Actions) -> bool {
         actions
             .iter()
-            .any(|a| matches!(a, GenericAction::If(..)))
+            .any(|a| matches!(a, GenericAction::If(..) | GenericAction::Switch(..)))
     }
     if !has_if(actions) {
         return (actions.clone(), HashMap::default());
@@ -1413,6 +1420,39 @@ fn rename_branch_lets(
                         symbol_gen,
                     );
                     out.push(GenericAction::If(span.clone(), cond, then_out, else_out));
+                }
+                GenericAction::Switch(span, scrutinee, cases, default_actions) => {
+                    let scrutinee = rename_expr(scrutinee, renames);
+                    let mut cases_out = Vec::with_capacity(cases.len());
+                    for (k, acts) in cases {
+                        let mut arm_scope = scope.clone();
+                        let mut arm_renames = renames.clone();
+                        let arm_out = rename_block(
+                            acts,
+                            true,
+                            &mut arm_scope,
+                            &mut arm_renames,
+                            reverse,
+                            symbol_gen,
+                        );
+                        cases_out.push((*k, arm_out));
+                    }
+                    let mut def_scope = scope.clone();
+                    let mut def_renames = renames.clone();
+                    let def_out = rename_block(
+                        default_actions,
+                        true,
+                        &mut def_scope,
+                        &mut def_renames,
+                        reverse,
+                        symbol_gen,
+                    );
+                    out.push(GenericAction::Switch(
+                        span.clone(),
+                        scrutinee,
+                        cases_out,
+                        def_out,
+                    ));
                 }
             }
         }

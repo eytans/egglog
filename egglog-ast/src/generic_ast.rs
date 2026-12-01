@@ -85,6 +85,13 @@ where
         GenericActions<Head, Leaf>,
         GenericActions<Head, Leaf>,
     ),
+    /// Multi-way O(1) dispatch action: `(switch <expr> (<i64> <action>*)* [(default <action>*)])`.
+    Switch(
+        Span,
+        GenericExpr<Head, Leaf>,
+        Vec<(i64, GenericActions<Head, Leaf>)>,
+        GenericActions<Head, Leaf>,
+    ),
 }
 
 /// How a rule is evaluated. The three modes are mutually exclusive, so they

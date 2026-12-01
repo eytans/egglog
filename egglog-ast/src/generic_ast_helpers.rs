@@ -169,6 +169,24 @@ where
                 }
                 write!(f, "))")
             }
+            GenericAction::Switch(_, scrutinee, cases, default_actions) => {
+                write!(f, "(switch {scrutinee}")?;
+                for (key, actions) in cases {
+                    write!(f, " ({key}")?;
+                    for a in &actions.0 {
+                        write!(f, " {a}")?;
+                    }
+                    write!(f, ")")?;
+                }
+                if cases.is_empty() || !default_actions.0.is_empty() {
+                    write!(f, " (default")?;
+                    for a in &default_actions.0 {
+                        write!(f, " {a}")?;
+                    }
+                    write!(f, ")")?;
+                }
+                write!(f, ")")
+            }
         }
     }
 }
@@ -327,6 +345,17 @@ where
                                 else_actions.visit_actions(f),
                             )
                         }
+                        GenericAction::Switch(span, scrutinee, cases, default_actions) => {
+                            GenericAction::Switch(
+                                span,
+                                scrutinee,
+                                cases
+                                    .into_iter()
+                                    .map(|(k, acts)| (k, acts.visit_actions(f)))
+                                    .collect(),
+                                default_actions.visit_actions(f),
+                            )
+                        }
                         other => other,
                     };
                     f(a)
@@ -403,6 +432,13 @@ where
                 then_actions.visit_vars(f);
                 else_actions.visit_vars(f);
             }
+            GenericAction::Switch(_, scrutinee, cases, default_actions) => {
+                scrutinee.visit_vars(f);
+                for (_, actions) in cases {
+                    actions.visit_vars(f);
+                }
+                default_actions.visit_vars(f);
+            }
         }
     }
 
@@ -453,6 +489,19 @@ where
                         .collect(),
                 ),
             ),
+            GenericAction::Switch(span, scrutinee, cases, default_actions) => {
+                GenericAction::Switch(
+                    span.clone(),
+                    f(scrutinee),
+                    cases
+                        .iter()
+                        .map(|(k, acts)| {
+                            (*k, GenericActions(acts.0.iter().map(|a| a.map_exprs(f)).collect()))
+                        })
+                        .collect(),
+                    GenericActions(default_actions.0.iter().map(|a| a.map_exprs(f)).collect()),
+                )
+            }
         }
     }
 
@@ -486,6 +535,17 @@ where
                 then_actions.visit_exprs(f),
                 else_actions.visit_exprs(f),
             ),
+            GenericAction::Switch(span, scrutinee, cases, default_actions) => {
+                GenericAction::Switch(
+                    span,
+                    scrutinee.visit_exprs(f),
+                    cases
+                        .into_iter()
+                        .map(|(k, acts)| (k, acts.visit_exprs(f)))
+                        .collect(),
+                    default_actions.visit_exprs(f),
+                )
+            }
         }
     }
 
@@ -547,6 +607,26 @@ where
                 );
                 GenericAction::If(span, cond, then_actions, else_actions)
             }
+            GenericAction::Switch(span, scrutinee, cases, default_actions) => {
+                let scrutinee = scrutinee.subst_leaf(&mut fvar_expr!());
+                let cases = cases
+                    .into_iter()
+                    .map(|(k, acts)| {
+                        (
+                            k,
+                            GenericActions(acts.0.into_iter().map(|a| a.map_def_use(fvar)).collect()),
+                        )
+                    })
+                    .collect();
+                let default_actions = GenericActions(
+                    default_actions
+                        .0
+                        .into_iter()
+                        .map(|a| a.map_def_use(fvar))
+                        .collect(),
+                );
+                GenericAction::Switch(span, scrutinee, cases, default_actions)
+            }
         }
     }
 
@@ -598,6 +678,17 @@ where
                 then_actions.map_symbols(head, leaf),
                 else_actions.map_symbols(head, leaf),
             ),
+            GenericAction::Switch(span, scrutinee, cases, default_actions) => {
+                GenericAction::Switch(
+                    span,
+                    scrutinee.map_symbols(head, leaf),
+                    cases
+                        .into_iter()
+                        .map(|(k, acts)| (k, acts.map_symbols(head, leaf)))
+                        .collect(),
+                    default_actions.map_symbols(head, leaf),
+                )
+            }
         }
     }
 

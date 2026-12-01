@@ -52,6 +52,8 @@ pub enum BuiltinPrimOp {
     AddI64,
     SubI64,
     MulI64,
+    DivI64,
+    RemI64,
     BitAndI64,
     BitOrI64,
     BitXorI64,
@@ -79,6 +81,8 @@ impl BuiltinPrimOp {
             BuiltinPrimOp::AddI64
             | BuiltinPrimOp::SubI64
             | BuiltinPrimOp::MulI64
+            | BuiltinPrimOp::DivI64
+            | BuiltinPrimOp::RemI64
             | BuiltinPrimOp::BitAndI64
             | BuiltinPrimOp::BitOrI64
             | BuiltinPrimOp::BitXorI64
@@ -117,6 +121,26 @@ fn try_box_i64_fast(v: i64) -> Option<Value> {
 }
 
 #[inline(always)]
+fn resolve_switch_arm(
+    sval: Value,
+    min_key: i64,
+    jump_table: &[Option<u32>],
+    sparse_cases: &[(Value, u32)],
+) -> Option<u32> {
+    if !jump_table.is_empty() {
+        try_unbox_i64_fast(sval)
+            .and_then(|k| k.checked_sub(min_key))
+            .and_then(|d| usize::try_from(d).ok())
+            .and_then(|idx| jump_table.get(idx).copied().flatten())
+    } else {
+        sparse_cases
+            .iter()
+            .find(|(k, _)| *k == sval)
+            .map(|(_, idx)| *idx)
+    }
+}
+
+#[inline(always)]
 fn eval_builtin_prim_scalar(op: BuiltinPrimOp, a: Value, b: Value, c: Value) -> Option<Value> {
     match op {
         BuiltinPrimOp::AddI64 => {
@@ -130,6 +154,14 @@ fn eval_builtin_prim_scalar(op: BuiltinPrimOp, a: Value, b: Value, c: Value) -> 
         BuiltinPrimOp::MulI64 => {
             let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
             try_box_i64_fast(x.checked_mul(y)?)
+        }
+        BuiltinPrimOp::DivI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            try_box_i64_fast(x.checked_div(y)?)
+        }
+        BuiltinPrimOp::RemI64 => {
+            let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
+            try_box_i64_fast(x.checked_rem(y)?)
         }
         BuiltinPrimOp::BitAndI64 => {
             let (x, y) = (try_unbox_i64_fast(a)?, try_unbox_i64_fast(b)?);
@@ -1245,6 +1277,26 @@ impl ExecutionState<'_> {
                         return 0;
                     }
                 }
+                Instr::Switch {
+                    scrutinee,
+                    min_key,
+                    jump_table,
+                    sparse_cases,
+                    arms,
+                    default_instrs,
+                } => {
+                    let sval = eval_entry(vars, *scrutinee);
+                    let target = resolve_switch_arm(sval, *min_key, jump_table, sparse_cases);
+                    let branch_instrs = match target {
+                        Some(idx) => &arms[idx as usize],
+                        None => default_instrs,
+                    };
+                    if !branch_instrs.is_empty()
+                        && self.run_instrs_scalar(branch_instrs, vars) == 0
+                    {
+                        return 0;
+                    }
+                }
                 Instr::PrimOp {
                     op,
                     args,
@@ -1598,6 +1650,83 @@ impl ExecutionState<'_> {
                     *mask = then_mask;
                 }
             },
+            Instr::Switch {
+                scrutinee,
+                min_key,
+                jump_table,
+                sparse_cases,
+                arms,
+                default_instrs,
+            } => match scrutinee {
+                QueryEntry::Const(c) => {
+                    let branch_instrs =
+                        match resolve_switch_arm(*c, *min_key, jump_table, sparse_cases) {
+                            Some(idx) => &arms[idx as usize],
+                            None => default_instrs,
+                        };
+                    for sub in branch_instrs {
+                        if mask.is_empty() {
+                            break;
+                        }
+                        self.run_instr(mask, sub, bindings);
+                    }
+                }
+                QueryEntry::Var(v) => {
+                    let mask_len = mask.len();
+                    let mut arm_masks: Vec<Option<Mask>> = (0..arms.len()).map(|_| None).collect();
+                    let mut default_mask: Option<Mask> = None;
+                    {
+                        let vals = &bindings[*v];
+                        for row in mask.ones() {
+                            match resolve_switch_arm(vals[row], *min_key, jump_table, sparse_cases)
+                            {
+                                Some(idx) => {
+                                    let m = arm_masks[idx as usize].get_or_insert_with(|| {
+                                        with_pool_set(|ps| Mask::empty(mask_len, ps))
+                                    });
+                                    m.set_bit(row);
+                                }
+                                None => {
+                                    let m = default_mask.get_or_insert_with(|| {
+                                        with_pool_set(|ps| Mask::empty(mask_len, ps))
+                                    });
+                                    m.set_bit(row);
+                                }
+                            }
+                        }
+                    }
+                    let mut out_mask = with_pool_set(|ps| Mask::empty(mask_len, ps));
+                    for (idx, arm_mask_opt) in arm_masks.into_iter().enumerate() {
+                        if let Some(mut am) = arm_mask_opt {
+                            if !am.is_empty() {
+                                for sub in &arms[idx] {
+                                    if am.is_empty() {
+                                        break;
+                                    }
+                                    self.run_instr(&mut am, sub, bindings);
+                                }
+                                out_mask.union(&am);
+                                if self.should_stop() {
+                                    *mask = out_mask;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(mut dm) = default_mask {
+                        if !dm.is_empty() {
+                            for sub in default_instrs {
+                                if dm.is_empty() {
+                                    break;
+                                }
+                                self.run_instr(&mut dm, sub, bindings);
+                            }
+                            out_mask.union(&dm);
+                        }
+                    }
+                    *mask = out_mask;
+                }
+            },
             Instr::PrimOp {
                 args,
                 arity,
@@ -1760,6 +1889,18 @@ pub(crate) enum Instr {
         cond: QueryEntry,
         then_instrs: Vec<Instr>,
         else_instrs: Vec<Instr>,
+    },
+
+    /// Multi-way O(1) dispatch on an `i64` `QueryEntry`.
+    /// When all case keys are unboxed `i64`s spanning `<= 256`, `jump_table` maps
+    /// `(key - min_key)` directly to an arm index; otherwise `sparse_cases` is searched.
+    Switch {
+        scrutinee: QueryEntry,
+        min_key: i64,
+        jump_table: Vec<Option<u32>>,
+        sparse_cases: Vec<(Value, u32)>,
+        arms: Vec<Vec<Instr>>,
+        default_instrs: Vec<Instr>,
     },
 
     /// Fast inline scalar execution for built-in `i64`/`bool` primitives, with
